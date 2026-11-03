@@ -75,6 +75,7 @@ typedef struct {
 	int			loc_acff;
 	int			tex_mode;
 	int			color_mode;
+	uint32_t	attrib_mask;	// vertex inputs this permutation actually declares
 } gl3_program_t;
 
 #define GL3_MAX_PROGRAMS	64
@@ -93,6 +94,21 @@ static GLuint			gl3_vao;
 static GLuint			gl3_vbo;
 static GLuint			gl3_ibo;
 static GLuint			gl3_ubo;
+
+// The vertex stream is one buffer, allocated once at init. It used to be
+// re-specified with glBufferData() on every draw from a size the draw then
+// re-derived per attribute; when those two disagreed (or the driver rejected
+// the reallocation) the next glBufferSubData was out of range. A fixed store
+// removes that failure mode: the size is known, a draw validates against it,
+// and no draw can resize it.
+#define GL3_STREAM_VERTS			( SHADER_MAX_VERTEXES * 2 )	// 2x: stencil-shadow vertex array
+#define GL3_STREAM_BYTES_PER_VERT	( 16 + 4 + 8 + 8 + 8 + 16 + 4 + 4 )
+#define GL3_STREAM_SIZE				( GL3_STREAM_VERTS * GL3_STREAM_BYTES_PER_VERT + 16 )
+#define GL3_ATTR_MAX_SLICE_BYTES	( GL3_STREAM_VERTS * 16 )
+static uint32_t			gl3_vbo_size;		// bytes actually in the store
+static byte				*gl3_zero_attr;		// zero source for an input with no front-end array
+static qboolean			gl3_attr_anomaly_reported;
+static qboolean			gl3_attr_layout_logged;	// first multi-texture draw, once
 
 static GLuint			gl3_main_fbo;
 static GLuint			gl3_main_color;
@@ -123,6 +139,7 @@ static qboolean			gl3_context_lost;
 static int				gl3_texture_count;
 static qboolean			gl3_selftest_registered;
 static qboolean			gl3_bad_upload_reported;	// one line, not one per lightmap sub-image
+static qboolean			gl3_cinematic_logged;		// first cinematic frame: sizes on both sides
 static qboolean			gl3_composite_reported;
 
 // --- M4: MSAA + bloom ------------------------------------------------------
@@ -803,6 +820,92 @@ static GLuint GL3_LinkProgram( const char *vs_name, const char *fs_name, const c
 // Pipeline definitions -> GL programs
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Vertex inputs: one table, one source of truth
+//
+// The attribute set a draw uploads used to be derived twice: once to size the
+// buffer (sum over the tess flags) and once more inside the upload macro (count
+// x elemsize at a running offset). The table below is the only definition of
+// what each input is; allocation, offsets and the GL calls all read it, so they
+// cannot disagree. `name` is the shader input, queried per program with
+// glGetAttribLocation: the GLES front end reports the tess flags the *stage*
+// prepared, while the permutation declares the inputs it actually reads (the
+// generated GLSL guards them with USE_TX1/USE_ENV/...), and uploading an input
+// the program does not declare is how an attribute with no source array reached
+// glBufferSubData.
+//
+//   flags                          locations, in this order
+//   TESS_XYZ                       0  vec4 (xyz, w unused)
+//   TESS_RGBA0                     1  RGBA8 vertex colour
+//   TESS_ST0/ST1/ST2               2/3/4  vec2
+//   TESS_NNN (env lighting)        5  vec4 normal
+//   TESS_RGBA1/RGBA2               6/7  RGBA8
+//
+// The per-pixel lighting program is the exception (loc0 xyz, loc1 the lighting
+// bundle's st, loc2 normal) and is bound by GL3_BindLightingGeometry.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	uint32_t	flag;		// TESS_* bit that supplies this input
+	GLint		loc;		// shader attribute location (layout(location=) in the GLSL)
+	GLint		size;		// components per element
+	GLenum		type;
+	GLsizei		stride;		// bytes per element = sizeof of the source type
+	const char	*name;		// shader input name, for glGetAttribLocation
+} gl3_attr_def_t;
+
+#define GL3_ATTR_COUNT ((int)( sizeof( gl3_attr_defs ) / sizeof( gl3_attr_defs[0] ) ))
+
+static const gl3_attr_def_t gl3_attr_defs[] = {
+	{ TESS_XYZ,   0, 4, GL_FLOAT,         sizeof( vec4_t ),     "in_position"   },
+	{ TESS_RGBA0, 1, 4, GL_UNSIGNED_BYTE, sizeof( color4ub_t ), "in_color0"     },
+	{ TESS_ST0,   2, 2, GL_FLOAT,         sizeof( vec2_t ),     "in_tex_coord0" },
+	{ TESS_ST1,   3, 2, GL_FLOAT,         sizeof( vec2_t ),     "in_tex_coord1" },
+	{ TESS_ST2,   4, 2, GL_FLOAT,         sizeof( vec2_t ),     "in_tex_coord2" },
+	{ TESS_NNN,   5, 4, GL_FLOAT,         sizeof( vec4_t ),     "in_normal"     },
+	{ TESS_RGBA1, 6, 4, GL_UNSIGNED_BYTE, sizeof( color4ub_t ), "in_color1"     },
+	{ TESS_RGBA2, 7, 4, GL_UNSIGNED_BYTE, sizeof( color4ub_t ), "in_color2"     },
+};
+
+// The front-end array behind an input location. A NULL is a front-end contract
+// violation (see the note in GL3_BindTessellation), never a reason to hand the
+// driver a NULL pointer.
+static const void *GL3_AttrSource( GLint loc )
+{
+	switch ( loc ) {
+	case 0: return &tess.xyz[0];
+	case 1: return tess.svars.colors[0][0].rgba;
+	case 2: return tess.svars.texcoordPtr[0];
+	case 3: return tess.svars.texcoordPtr[1];
+	case 4: return tess.svars.texcoordPtr[2];
+	case 5: return &tess.normal[0];
+	case 6: return tess.svars.colors[1][0].rgba;
+	case 7: return tess.svars.colors[2][0].rgba;
+	default: return NULL;
+	}
+}
+
+// Which locations does this linked program declare? Including the lighting
+// program's own names means the same mask answers for both layouts.
+static uint32_t GL3_ProbeAttribMask( GLuint program )
+{
+	static const char *extra_names[] = { "in_tex_coord", "in_normal" };
+	uint32_t mask = 0;
+	int i;
+
+	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+		GLint loc = qglGetAttribLocation( program, gl3_attr_defs[i].name );
+		if ( loc >= 0 && loc < 32 )
+			mask |= ( 1u << loc );
+	}
+	for ( i = 0; i < (int)( sizeof( extra_names ) / sizeof( extra_names[0] ) ); i++ ) {
+		GLint loc = qglGetAttribLocation( program, extra_names[i] );
+		if ( loc >= 0 && loc < 32 )
+			mask |= ( 1u << loc );
+	}
+	return mask;
+}
+
 typedef struct {
 	const char *vs;
 	const char *fs;
@@ -1112,6 +1215,9 @@ static gl3_program_t *GL3_GetProgram( const Vk_Pipeline_Def *def )
 	prog->loc_identity_color = qglGetUniformLocation( program, "identity_color" );
 	prog->loc_identity_alpha = qglGetUniformLocation( program, "identity_alpha" );
 	prog->loc_acff = qglGetUniformLocation( program, "acff" );
+
+	// The linked program, not the front end, says which vertex inputs exist.
+	prog->attrib_mask = GL3_ProbeAttribMask( program );
 
 	// glUniform* requires the program to be current. Setting the defaults below
 	// without it is GL_INVALID_OPERATION and leaves every specialization value
@@ -1796,6 +1902,8 @@ void vk_initialize( void )
 	gl3_gl_errors = 0;
 	gl3_first_frame_checked = 0;
 	gl3_composite_reported = qfalse;
+	gl3_attr_anomaly_reported = qfalse;
+	gl3_attr_layout_logged = qfalse;
 	gl3_first_bad_call[0] = '\0';
 	gl3_trace_errors = 0;
 
@@ -1830,6 +1938,27 @@ void vk_initialize( void )
 	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
 	qglBufferData( GL_UNIFORM_BUFFER, (GLsizeiptr)sizeof( vkUniform_t ), NULL, GL_DYNAMIC_DRAW );
 	qglBindBuffer( GL_UNIFORM_BUFFER, 0 );
+
+	// The vertex stream: one store for every attribute slice, sized for the
+	// largest tessellation the front end can emit and never resized afterwards.
+	// The size is read back so a draw validates against what the driver really
+	// allocated, not against what we asked for.
+	{
+		GLint store = 0;
+
+		qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
+		qglBufferData( GL_ARRAY_BUFFER, (GLsizeiptr)GL3_STREAM_SIZE, NULL, GL_STREAM_DRAW );
+		qglGetBufferParameteriv( GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &store );
+		gl3_vbo_size = store > 0 ? (uint32_t)store : (uint32_t)GL3_STREAM_SIZE;
+		qglBindBuffer( GL_ARRAY_BUFFER, 0 );
+		ri.Printf( PRINT_ALL, "GLES3: vertex stream %u bytes (%d requested, %u KB)\n",
+			gl3_vbo_size, (int)GL3_STREAM_SIZE, gl3_vbo_size / 1024 );
+	}
+
+	if ( !gl3_zero_attr ) {
+		gl3_zero_attr = (byte *)ri.Malloc( GL3_ATTR_MAX_SLICE_BYTES );
+		Com_Memset( gl3_zero_attr, 0, GL3_ATTR_MAX_SLICE_BYTES );
+	}
 	qglBindVertexArray( 0 );
 
 	GL3_CreateTargets();
@@ -1927,6 +2056,13 @@ void vk_shutdown( refShutdownCode_t code )
 		ri.Free( gl3_uniform_stage );
 		gl3_uniform_stage = NULL;
 	}
+
+	if ( gl3_zero_attr ) {
+		ri.Free( gl3_zero_attr );
+		gl3_zero_attr = NULL;
+	}
+	gl3_vbo_size = 0;
+	gl3_attr_anomaly_reported = qfalse;
 
 	vk.active = qfalse;
 	vk.fboActive = qfalse;
@@ -2069,6 +2205,16 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height,
 			return;
 		}
 		qglPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
+		if ( !gl3_cinematic_logged && image->imgName[0] == '*' ) {
+			// The FMV is the one per-frame sub-image upload, and its colours are
+			// its own question (the <cinematic> shader is single-stage / single
+			// bundle, so the multi-texture path cannot affect it). State both
+			// sides of the rectangle once.
+			gl3_cinematic_logged = qtrue;
+			ri.Printf( PRINT_ALL, "GLES3: cinematic frame: %ix%i into '%s' (texture %ix%i, %s)\n",
+				width, height, image->imgName, x + image->uploadWidth, y + image->uploadHeight,
+				update ? "sub-image" : "full" );
+		}
 		qglTexSubImage2D( GL_TEXTURE_2D, 0, x, y, width, height,
 			GL_RGBA, GL_UNSIGNED_BYTE, pixels );
 		if ( gl3_first_frame_checked < 60 )
@@ -2651,111 +2797,211 @@ void vk_bind_lighting( int stage, int bundle )
 	gl3_lighting_bundle = bundle;
 }
 
+// The per-pixel lighting program reads a different trio (loc0 xyz, loc1 the
+// lighting bundle's st, loc2 normal) from the same stream buffer, with the same
+// offset arithmetic and the same "validate against the store" rule.
 static void GL3_BindLightingGeometry( int bundle )
 {
+	static const struct {
+		GLint	loc;
+		GLint	size;
+		GLsizei	stride;
+	} layout[3] = {
+		{ 0, 4, sizeof( vec4_t ) },
+		{ 1, 2, sizeof( vec2_t ) },
+		{ 2, 4, sizeof( vec4_t ) },
+	};
+	const void *src[3];
 	int count = tess.numVertexes;
 	uint32_t total = 0, offset = 0;
+	int i;
 
-	if ( count <= 0 || bundle < 0 || bundle >= 2 || !tess.svars.texcoordPtr[bundle] )
+	if ( count <= 0 || bundle < 0 || bundle >= 2 )
 		return;
 
-	total = (uint32_t)count * ( sizeof( vec4_t ) + sizeof( vec2_t ) + sizeof( vec4_t ) );
+	src[0] = &tess.xyz[0];
+	src[1] = tess.svars.texcoordPtr[bundle];
+	src[2] = &tess.normal[0];
+
+	for ( i = 0; i < 3; i++ )
+		total = (uint32_t)PAD( total + (uint32_t)count * layout[i].stride, 4 );
+
+	if ( total > gl3_vbo_size ) {
+		if ( !gl3_attr_anomaly_reported ) {
+			gl3_attr_anomaly_reported = qtrue;
+			ri.Printf( PRINT_WARNING, "GLES3: lighting stream overflow: need %u of %u bytes "
+				"(count=%d bundle=%d) -- draw skipped\n", total, gl3_vbo_size, count, bundle );
+		}
+		return;
+	}
 
 	qglBindVertexArray( gl3_vao );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
-	qglBufferData( GL_ARRAY_BUFFER, (GLsizeiptr)total, NULL, GL_STREAM_DRAW );
-	if ( gl3_first_frame_checked < 60 )
-		GL3_TRACE( "lighting: glBufferData" );
 
-	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)( count * sizeof( vec4_t ) ), &tess.xyz[0] );
-	qglEnableVertexAttribArray( 0 );
-	qglVertexAttribPointer( 0, 4, GL_FLOAT, GL_FALSE, sizeof( vec4_t ), (const void *)(uintptr_t)offset );
-	if ( gl3_first_frame_checked < 60 )
-		GL3_TRACE( "lighting: attr 0 (xyz)" );
-	offset = (uint32_t)PAD( offset + count * sizeof( vec4_t ), 4 );
+	for ( i = 0; i < 3; i++ ) {
+		GLsizeiptr bytes = (GLsizeiptr)count * layout[i].stride;
+		const void *p = src[i];
 
-	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)( count * sizeof( vec2_t ) ), tess.svars.texcoordPtr[bundle] );
-	qglEnableVertexAttribArray( 1 );
-	qglVertexAttribPointer( 1, 2, GL_FLOAT, GL_FALSE, sizeof( vec2_t ), (const void *)(uintptr_t)offset );
-	if ( gl3_first_frame_checked < 60 )
-		GL3_TRACE( "lighting: attr 1 (st)" );
-	offset = (uint32_t)PAD( offset + count * sizeof( vec2_t ), 4 );
+		if ( !p ) {
+			if ( !gl3_attr_anomaly_reported ) {
+				gl3_attr_anomaly_reported = qtrue;
+				ri.Printf( PRINT_WARNING, "GLES3: lighting input %d has no source array "
+					"(count=%d bundle=%d) -- using zeros\n", layout[i].loc, count, bundle );
+			}
+			p = gl3_zero_attr;
+		}
 
-	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)( count * sizeof( vec4_t ) ), &tess.normal[0] );
-	qglEnableVertexAttribArray( 2 );
-	qglVertexAttribPointer( 2, 4, GL_FLOAT, GL_FALSE, sizeof( vec4_t ), (const void *)(uintptr_t)offset );
-	if ( gl3_first_frame_checked < 60 )
-		GL3_TRACE( "lighting: attr 2 (normal)" );
+		qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, bytes, p );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_Trace_( va( "lighting attr %d: glBufferSubData", layout[i].loc ), __FILE__, __LINE__ );
+		qglEnableVertexAttribArray( layout[i].loc );
+		qglVertexAttribPointer( layout[i].loc, layout[i].size, GL_FLOAT, GL_FALSE,
+			layout[i].stride, (const void *)(uintptr_t)offset );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_Trace_( va( "lighting attr %d: glVertexAttribPointer", layout[i].loc ), __FILE__, __LINE__ );
+		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
+	}
 }
 
-// Tessellation flags -> vertex attribute set. The front end emits exactly the
-// flags below (see tr_shade.c's tess_flags per stage type); a shader permutation
-// only declares the locations its #ifdefs use, and a pointer for an unused
-// location is harmless. This table is the contract the Vulkan backend's
-// push_bind/push_attr switch encodes:
+// Upload this stage's vertex inputs into the fixed stream buffer.
 //
-//   flags                          locations bound
-//   TESS_XYZ                       0  (vec4 xyz)
-//   TESS_RGBA0                     1  (RGBA8 vertex colour)
-//   TESS_ST0                       2  (vec2)
-//   TESS_ST1                       3  (vec2)
-//   TESS_ST2                       4  (vec2)
-//   TESS_NNN (env lighting)        5  (vec4 normal)
-//   TESS_RGBA1                     6  (RGBA8)
-//   TESS_RGBA2                     7  (RGBA8)
+// Two rules, both learned from the 1.3.5 device log (attr 3 / TESS_ST1 was
+// rejected with GL_INVALID_VALUE on Mali):
 //
-// 2D/UI stages use TESS_XYZ|TESS_ST0|TESS_RGBA0 and the 2D MVP computed in
-// GL3_DefaultMVP. Colour-only stages use TESS_XYZ (loc 0) and the colour
-// program. The lighting variant binds 0/1/2 in vk_bind_lighting's order.
-static void GL3_BindTessellation( void )
+//  1. The program decides which inputs exist. `gl3_geometry_flags` is what the
+//     front end *prepared* for the stage; the linked permutation declares only
+//     the inputs its #ifdefs use. Intersecting the two is the same contract the
+//     Vulkan backend gets from the pipeline input layout, and it stops this
+//     backend from uploading an input the shader never reads.
+//  2. The slice offsets and the store size come from one loop over one table,
+//     so they cannot disagree. The store itself is allocated once at init and
+//     never resized, so an upload can only fail if the front end emitted more
+//     vertices than the engine allows -- which is now a logged skip, not a GL
+//     error.
+//
+// A NULL source is a front-end contract violation (R_ComputeTexCoords returns
+// early for an empty surface and for TCGEN_BAD, leaving texcoordPtr[b] unset);
+// the driver is never handed that pointer. Zeros are uploaded and it is named
+// once with the numbers.
+static void GL3_BindTessellation( const gl3_program_t *prog )
 {
 	uint32_t flags = gl3_geometry_flags;
+	uint32_t mask = prog ? prog->attrib_mask : 0u;
+	uint32_t consumed;
 	int count = tess.numVertexes;
-	uint32_t total = 0;
-	uint32_t offset = 0;
+	uint32_t total = 0, offset = 0;
+	int i;
 
 	if ( count <= 0 )
 		return;
 
-	// Size the buffer: one slice per attribute the pipeline consumes.
-	if ( flags & TESS_XYZ )   total += (uint32_t)count * sizeof( vec4_t );
-	if ( flags & TESS_RGBA0 ) total += (uint32_t)count * sizeof( color4ub_t );
-	if ( flags & TESS_ST0 )   total += (uint32_t)count * sizeof( vec2_t );
-	if ( flags & TESS_ST1 )   total += (uint32_t)count * sizeof( vec2_t );
-	if ( flags & TESS_ST2 )   total += (uint32_t)count * sizeof( vec2_t );
-	if ( flags & TESS_NNN )   total += (uint32_t)count * sizeof( vec4_t );
-	if ( flags & TESS_RGBA1 ) total += (uint32_t)count * sizeof( color4ub_t );
-	if ( flags & TESS_RGBA2 ) total += (uint32_t)count * sizeof( color4ub_t );
-	total = (uint32_t)PAD( total, 4 );
+	consumed = flags & mask;
+
+	// Position is the one input whose source (tess.xyz) is always valid for the
+	// current tessellation, and every vertex shader that declares it needs it.
+	// The dynamic-light and stencil-shadow passes flag only their own inputs
+	// (TESS_RGBA0|TESS_ST0), so position has to come from here or those draws
+	// use whatever pointer an earlier draw left behind.
+	if ( mask & ( 1u << 0 ) )
+		consumed |= TESS_XYZ;
+
+	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+		if ( consumed & gl3_attr_defs[i].flag )
+			total = (uint32_t)PAD( total + (uint32_t)count * gl3_attr_defs[i].stride, 4 );
+	}
+
+	// A program that declares no input this stage provides still has to be
+	// drawable (e.g. a position-only colour program): leave its arrays disabled
+	// so the shader reads the generic defaults instead of a stale pointer from
+	// an earlier draw.
+	if ( !total ) {
+		for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+			if ( mask & ( 1u << gl3_attr_defs[i].loc ) )
+				qglDisableVertexAttribArray( gl3_attr_defs[i].loc );
+		}
+		return;
+	}
+
+	if ( total > gl3_vbo_size ) {
+		// The store is sized for the largest tessellation the engine can emit;
+		// this cannot happen unless that assumption breaks. Say so once with the
+		// numbers rather than letting GL reject a slice that cannot fit.
+		if ( !gl3_attr_anomaly_reported ) {
+			gl3_attr_anomaly_reported = qtrue;
+			ri.Printf( PRINT_WARNING, "GLES3: vertex stream overflow: need %u of %u bytes "
+				"(count=%d flags=0x%x mask=0x%x) -- draw skipped\n",
+				total, gl3_vbo_size, count, flags, mask );
+		}
+		return;
+	}
 
 	qglBindVertexArray( gl3_vao );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
-	qglBufferData( GL_ARRAY_BUFFER, total ? (GLsizeiptr)total : 4, NULL, GL_STREAM_DRAW );
-	if ( gl3_first_frame_checked < 60 )
-		GL3_TRACE( "attributes: glBufferData" );
 
-#define GL3_ATTR( loc, n, type, ptr, elemsize ) do { \
-		GLsizeiptr bytes = (GLsizeiptr)count * (elemsize); \
-		qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, bytes, (const void *)( ptr ) ); \
-		if ( gl3_first_frame_checked < 60 ) \
-			GL3_Trace_( va( "attr %d: glBufferSubData", (loc) ), __FILE__, __LINE__ ); \
-		qglEnableVertexAttribArray( loc ); \
-		qglVertexAttribPointer( loc, ( n ), ( type ), GL_FALSE, (GLsizei)( elemsize ), (const void *)(uintptr_t)offset ); \
-		if ( gl3_first_frame_checked < 60 ) \
-			GL3_Trace_( va( "attr %d: glVertexAttribPointer", (loc) ), __FILE__, __LINE__ ); \
-		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 ); \
-	} while ( 0 )
+	// The first draw that consumes a second texture bundle prints the exact
+	// layout it is about to upload: that is the draw shape the 1.3.5 log blamed
+	// (attr 3 / TESS_ST1), so the numbers have to be in the log if anything
+	// about it is still wrong.
+	if ( !gl3_attr_layout_logged && ( consumed & TESS_ST1 ) ) {
+		char line[256];
+		uint32_t o = 0;
+		int n = 0;
 
-	if ( flags & TESS_XYZ )   GL3_ATTR( 0, 4, GL_FLOAT,         &tess.xyz[0],                 sizeof( vec4_t ) );
-	if ( flags & TESS_RGBA0 ) GL3_ATTR( 1, 4, GL_UNSIGNED_BYTE, tess.svars.colors[0][0].rgba,  sizeof( color4ub_t ) );
-	if ( flags & TESS_ST0 )   GL3_ATTR( 2, 2, GL_FLOAT,         tess.svars.texcoordPtr[0],    sizeof( vec2_t ) );
-	if ( flags & TESS_ST1 )   GL3_ATTR( 3, 2, GL_FLOAT,         tess.svars.texcoordPtr[1],    sizeof( vec2_t ) );
-	if ( flags & TESS_ST2 )   GL3_ATTR( 4, 2, GL_FLOAT,         tess.svars.texcoordPtr[2],    sizeof( vec2_t ) );
-	if ( flags & TESS_NNN )   GL3_ATTR( 5, 4, GL_FLOAT,         &tess.normal[0],              sizeof( vec4_t ) );
-	if ( flags & TESS_RGBA1 ) GL3_ATTR( 6, 4, GL_UNSIGNED_BYTE, tess.svars.colors[1][0].rgba,  sizeof( color4ub_t ) );
-	if ( flags & TESS_RGBA2 ) GL3_ATTR( 7, 4, GL_UNSIGNED_BYTE, tess.svars.colors[2][0].rgba,  sizeof( color4ub_t ) );
+		gl3_attr_layout_logged = qtrue;
+		for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+			const gl3_attr_def_t *a = &gl3_attr_defs[i];
+			uint32_t bytes;
 
-#undef GL3_ATTR
+			if ( !( consumed & a->flag ) )
+				continue;
+			bytes = (uint32_t)count * a->stride;
+			n += Com_sprintf( line + n, sizeof( line ) - n, " %d:%u+%u", a->loc, o, bytes );
+			o = (uint32_t)PAD( o + bytes, 4 );
+		}
+		ri.Printf( PRINT_ALL, "GLES3: first multi-texture draw: count=%d flags=0x%x mask=0x%x "
+			"total=%u store=%u st1-src=%s slices:%s\n",
+			count, flags, mask, total, gl3_vbo_size,
+			tess.svars.texcoordPtr[1] ? "array" : "NULL", line );
+	}
+
+	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+		const gl3_attr_def_t *a = &gl3_attr_defs[i];
+		GLsizeiptr bytes;
+		const void *src;
+
+		if ( !( consumed & a->flag ) ) {
+			// Declared by the program but not supplied by this stage: disabling
+			// the array makes the shader read the generic default (0,0,0,1)
+			// instead of whatever the previous draw left in the VAO.
+			if ( mask & ( 1u << a->loc ) )
+				qglDisableVertexAttribArray( a->loc );
+			continue;
+		}
+
+		bytes = (GLsizeiptr)count * a->stride;
+		src = GL3_AttrSource( a->loc );
+		if ( !src ) {
+			if ( !gl3_attr_anomaly_reported ) {
+				gl3_attr_anomaly_reported = qtrue;
+				ri.Printf( PRINT_WARNING,
+					"GLES3: input %d (%s) has no source array for this surface "
+					"(count=%d flags=0x%x mask=0x%x) -- using zeros\n",
+					a->loc, a->name, count, flags, mask );
+			}
+			src = gl3_zero_attr;
+		}
+
+		qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, bytes, src );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_Trace_( va( "attr %d: glBufferSubData", a->loc ), __FILE__, __LINE__ );
+		qglEnableVertexAttribArray( a->loc );
+		qglVertexAttribPointer( a->loc, a->size, a->type, GL_FALSE, a->stride,
+			(const void *)(uintptr_t)offset );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_Trace_( va( "attr %d: glVertexAttribPointer", a->loc ), __FILE__, __LINE__ );
+
+		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
+	}
 }
 
 void vk_bind_index( void )
@@ -2934,7 +3180,7 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 		GL3_BindLightingGeometry( gl3_lighting_bundle );
 		gl3_lighting = qfalse;
 	} else {
-		GL3_BindTessellation();
+		GL3_BindTessellation( prog );
 	}
 	if ( gl3_first_frame_checked < 60 )
 		GL3_TRACE( "draw: attributes" );

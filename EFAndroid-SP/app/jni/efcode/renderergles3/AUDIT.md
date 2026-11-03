@@ -202,6 +202,56 @@ Two further correctness fixes came out of reading the same paths:
 * `vk_shutdown` released neither `gl3_gamma_vao`, the flare VBO, the flare
   query objects nor the flare program, leaking them on every vid_restart.
 
+## 5d. 1.3.6 — the vertex-input binder
+
+The 1.3.5 per-call probe named the remaining `GL_INVALID_VALUE` exactly:
+
+```
+GLES3: FIRST offending call: attr 3: glBufferSubData -> GL_INVALID_VALUE
+```
+
+Attribute 3 is `in_tex_coord1` (`TESS_ST1`), the UV set of the second texture
+bundle — the lightmap of a collapsed world surface, or the second `map` layer of
+a detail shader. The backend was feeding the stream wrongly in two ways, both
+now removed:
+
+1. **Over-binding.** The upload set was the front end's tess flags alone. Those
+   describe what a *stage* prepared, while the linked permutation declares only
+   the inputs its `#ifdef`s use (`gen_vert.glsl` guards `in_tex_coord1` with
+   `USE_TX1`, `in_normal` with `USE_ENV`, `in_color0` with the colour modes).
+   Each program's declared locations are now queried once at link time
+   (`GL3_ProbeAttribMask`), stored in `gl3_program_t.attrib_mask`, and the
+   upload is the intersection of that mask with the flags — the same contract
+   the Vulkan backend derives from its pipeline input layout. Position is
+   always uploaded when the program declares it, because `tess.xyz` is the one
+   source that is always valid and the dynamic-light and stencil-shadow passes
+   flag only their own inputs.
+2. **Two derivations of one layout.** The store was sized by a sum over the
+   flags and each slice was uploaded at an offset recomputed in the macro. The
+   attribute table (`gl3_attr_defs`) is now the only definition of every input:
+   one loop computes the slice offsets *and* the total, the store is allocated
+   once at init for the largest tessellation the engine can emit (`GL3_STREAM_SIZE`,
+   size read back with `glGetBufferParameteriv`), and it is never resized, so
+   no draw can hand the driver a slice that does not fit.
+
+A source array the front end did not produce (`R_ComputeTexCoords` returns
+before assigning `tess.svars.texcoordPtr[b]` when the surface is empty or the
+bundle's `tcGen` is `TCGEN_BAD`) is no longer passed to GL: the binder uploads
+zeros for that slice and prints the input, count, flags and mask once. The
+first multi-texture draw also prints its whole layout
+(`first multi-texture draw: count.. flags.. mask.. total.. store.. st1-src..`),
+so a wrong UV set is visible in the log rather than only on screen.
+
+Mechanism of the visible corruption: every stage that samples a second bundle
+(world lightmaps, in-world screen/panel art collapsed to a two-texture
+permutation) multiplies or adds that bundle's texel. With its UV attribute
+invalid, the second bundle reads one constant texel over the whole surface, so
+the surface loses its spatial lightmap/detail and takes a flat tint. Stages
+with a single bundle — LCARS panels, HUD, console, fonts, the `<cinematic>`
+movie — never enable attribute 3 and were unaffected, which is exactly the
+split the user saw. The FMV is therefore *not* explained by this bug; its
+first frame is now logged (`cinematic frame: WxH into '<name>' (texture WxH)`).
+
 ## 5b. What is missing (the original plan, kept for the remaining work)
 
 1. **Backend layer** (`gl3_backend.c`): implement the drawing interface the

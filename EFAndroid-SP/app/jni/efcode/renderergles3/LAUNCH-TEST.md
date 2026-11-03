@@ -205,3 +205,52 @@ If the screen is still black, send, in this order:
    not reaching present and the problem is earlier;
 3. the same information for `setrenderer vulkan` (the reference: Vulkan must
    keep working exactly as before).
+
+## 8. 1.3.6 — the vertex-input binder (the colour corruption)
+
+1.3.5's probe answered the question it was built for: the rejection is not a
+generic GL error, it is
+
+```
+GLES3: FIRST offending call: attr 3: glBufferSubData -> GL_INVALID_VALUE
+```
+
+i.e. `TESS_ST1` (shader input 3, `in_tex_coord1`, the UV set of the *second*
+texture bundle) was handed to `glBufferSubData`. Two things were wrong with how
+this backend fed the stream:
+
+* **It uploaded inputs the program does not read.** The upload set came only
+  from the front end's tess flags (what the stage *prepared*); the linked
+  permutation declares only what its `#ifdef`s use. This backend now asks the
+  program (`glGetAttribLocation` per input) and uploads the intersection — the
+  same contract the Vulkan backend gets from its pipeline input layout.
+* **Allocation and per-slice offsets were derived twice.** The store was sized
+  by one sum over the flags and each slice uploaded at an offset recomputed in
+  the upload macro. Both now come from one table and one loop, and the store is
+  allocated once at init (`GLES3: vertex stream ... bytes`) and never resized,
+  so a slice cannot be out of range and no draw can shrink the buffer.
+
+A source array the front end never produced (it can be left NULL: the shared
+`R_ComputeTexCoords` returns early for an empty surface and for `TCGEN_BAD`) is
+no longer handed to the driver — zeros are uploaded and it is named once.
+
+New log lines and what they mean:
+
+```
+GLES3: vertex stream 136016 bytes (136016 requested, 132 KB)
+GLES3: first multi-texture draw: count=N flags=0x.. mask=0x.. total=.. store=.. st1-src=array|NULL slices: 0:0+.. 1:..+.. 2:..+..
+GLES3: input 3 (in_tex_coord1) has no source array for this surface (...) -- using zeros
+GLES3: cinematic frame: WxH into '*scratch0' (texture WxH, sub-image)
+```
+
+`st1-src=array` means the front end did produce the lightmap/detail UVs: with
+the store fixed there is nothing left for the driver to reject, and the
+multi-textured surfaces (world, in-world screens) get real per-pixel UVs again.
+`st1-src=NULL` (or the `has no source array` warning) means the stage flagged a
+bundle it never filled — the surface is then lit by a constant instead of the
+lightmap, and that line says exactly which input and which draw shape.
+
+The last line is for the FMV, which is *not* part of this bug: `<cinematic>` is
+a single-stage, single-bundle shader (`CreateInternalShaders` in tr_shader.c),
+so it never touches input 3. If the movie still looks wrong while the world is
+right, send that line plus the texture size it names.
