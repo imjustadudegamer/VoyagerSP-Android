@@ -38,10 +38,18 @@ GLES3: renderer : ...
 GLES3: version  : OpenGL ES 3.2 ... (ES 3,2)
 GLES3: config   : 1920x1080 depth=24 stencil=8 multisample=0 (samples=1) fbo=1
 GLES3: extensions: ...
+GLES3: target main      : complete (1920x1080, colour=.., depth=..)
+GLES3: target screenMap : complete (1920x1080, colour=.., depth=..)
 GLES3: backend initialized (1920x1080, gamma pass on, programs=N)
 Renderer modules available: vulkan
+...
+GLES3: composite: scene texture .. -> drawable 1920x1080 (program .., gamma 1.00, overbright N)
 ```
-(`programs=0` at this point is normal: programs compile on first bind.)
+(`programs=0` at this point is normal: programs compile on first bind. The
+`composite:` line prints once, on the first presented frame: it names the
+texture the composite reads and the window size it draws into. A missing
+`target ... : complete` line means that pass cannot render at all; the warning
+variant says which attachment is at fault.)
 
 `gles3_selftest` must print:
 * `objects: programs=N textures=M fbo=.. screenmap_fbo=.. vbo=.. ibo=.. ubo=.. vao=..`
@@ -149,3 +157,51 @@ upload as the UI; with the uniform-default and UBO fixes in, if it is still
 magenta the next step is to add a one-shot log of the scratch image's
 `uploadWidth/uploadHeight` versus the frame's `cols/rows` (the only remaining
 way the upload rectangle can disagree with the texture).
+
+## 7. 1.3.5 — the black frame, and the per-call probe
+
+1.3.4 printed `gamma pass on` (the shader-embed fix landed) but the screen was
+pure black while audio and the game loop ran. That is a composite bug, not a
+scene bug: the scene was rendered and then thrown away. Two independent causes,
+both fixed:
+
+* **The composite drew into the scene target.** `vk_end_frame` leaves
+  `gl3_main_fbo` bound; `vk_present_frame` never bound the default framebuffer,
+  so the gamma draw sampled `gl3_main_color` while writing into the framebuffer
+  that texture is attached to, and the window was never touched. (The blit
+  fallback always bound 0 — that is exactly why the pre-composite builds still
+  showed a picture, and why "the scene path used to work".) The pass now binds
+  framebuffer 0 first and the window size is used for the viewport.
+* **The composite inherited the last drawSurf's state.** A stencil phase leaves
+  `GL_STENCIL_TEST` on and an edge/depth-fill pass leaves the colour mask off;
+  either one discards every composite fragment. The pass now sets its own state
+  (stencil/depth/scissor/blend/cull off, `colorMask` all on, depth mask off).
+
+What the log should now show:
+
+```
+GLES3: target main      : complete (2400x1080, colour=..., depth=...)
+GLES3: target screenMap : complete (2400x1080, colour=..., depth=...)
+GLES3: backend initialized (2400x1080, gamma pass on, programs=0)
+GLES3: composite: scene texture N -> drawable 2400x1080 (program M, gamma 1.00, overbright X)
+```
+
+and then either the menu/FMV rendered normally, or — if the still-unexplained
+`GL_INVALID_VALUE` is still there — this line, which names the exact call:
+
+```
+GLES3: FIRST offending call: <call> -> GL_INVALID_VALUE at gl3_backend.c:<line>
+GLES3: offending call: <call> -> GL_INVALID_VALUE at gl3_backend.c:<line>
+GLES3:   first-error state: fbo=.. vao=.. program=.. pipeline=.. frame=.. (<check name>)
+```
+
+The probe runs for the first 60 frames and stops by itself
+(`GLES3: per-call probe closed after 60 frames ...`), so it cannot mask the
+normal grouped checks later.
+
+If the screen is still black, send, in this order:
+1. the seven lines above (targets, initialized, composite, probe lines);
+2. whether the `composite:` line appears at all — if it does not, the frame is
+   not reaching present and the problem is earlier;
+3. the same information for `setrenderer vulkan` (the reference: Vulkan must
+   keep working exactly as before).

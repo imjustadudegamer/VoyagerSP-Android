@@ -122,6 +122,8 @@ static int				gl3_first_frame_checked;
 static qboolean			gl3_context_lost;
 static int				gl3_texture_count;
 static qboolean			gl3_selftest_registered;
+static qboolean			gl3_bad_upload_reported;	// one line, not one per lightmap sub-image
+static qboolean			gl3_composite_reported;
 
 // --- M4: MSAA + bloom ------------------------------------------------------
 static int				gl3_samples;			// 1 = no MSAA
@@ -172,7 +174,7 @@ static int				gl3_lighting_bundle;
 
 // --- M5: program binary cache ---------------------------------------------
 #define GL3_PROG_CACHE_MAGIC	0x33454C47u	// "GLE3"
-#define GL3_PROG_CACHE_VERSION	1
+#define GL3_PROG_CACHE_VERSION	2	// 2: shader sources are part of the stamp
 typedef struct {
 	uint32_t	key;			// hash of (shader_type, fog_stage)
 	int			shader_type;
@@ -276,6 +278,18 @@ static void GL3_CheckErrors_( const char *where, const char *file, int line )
 		}
 		if ( gl3_gl_errors < GL3_MAX_GL_ERRORS ) {
 			ri.Printf( PRINT_WARNING, "GLES3: %s at %s:%i\n", GL3_ErrorName( err ), file, line );
+			if ( gl3_gl_errors == 0 ) {
+				// One line of context for the first error only: the bindings say
+				// whether the fault is a target, a vertex-array or a program.
+				GLint fbo = -1, vao = -1, program = -1;
+				qglGetIntegerv( GL_FRAMEBUFFER_BINDING, &fbo );
+				qglGetIntegerv( GL_VERTEX_ARRAY_BINDING, &vao );
+				qglGetIntegerv( GL_CURRENT_PROGRAM, &program );
+				ri.Printf( PRINT_WARNING,
+					"GLES3:   first-error state: fbo=%d vao=%d program=%d pipeline=%d "
+					"frame=%d (%s)\n", fbo, vao, program, gl3_pipeline,
+					gl3_first_frame_checked, where );
+			}
 			gl3_gl_errors++;
 			if ( gl3_gl_errors == GL3_MAX_GL_ERRORS )
 				ri.Printf( PRINT_WARNING, "GLES3: further GL errors suppressed\n" );
@@ -285,6 +299,36 @@ static void GL3_CheckErrors_( const char *where, const char *file, int line )
 }
 
 #define GL3_CHECK( where ) GL3_CheckErrors_( ( where ), __FILE__, __LINE__ )
+
+// Temporary per-call probe (first 60 frames): glGetError is sticky, so a grouped
+// check can only say "something before here failed". This records the call name
+// immediately after the call and prints the first offender once, then silences
+// itself. Remove once the offending call is known.
+static char gl3_first_bad_call[128];	// copied: some call names come from va()
+static int gl3_trace_errors;
+
+static void GL3_Trace_( const char *call, const char *file, int line )
+{
+	GLenum err;
+
+	if ( gl3_first_frame_checked >= 60 || gl3_trace_errors >= 8 )
+		return;
+
+	while ( ( err = qglGetError() ) != GL_NO_ERROR ) {
+		if ( err == 0x0507 )
+			gl3_context_lost = qtrue;
+		if ( !gl3_first_bad_call[0] ) {
+			Q_strncpyz( gl3_first_bad_call, call, sizeof( gl3_first_bad_call ) );
+			ri.Printf( PRINT_WARNING, "GLES3: FIRST offending call: %s -> %s at %s:%i\n",
+				gl3_first_bad_call, GL3_ErrorName( err ), file, line );
+		}
+		ri.Printf( PRINT_WARNING, "GLES3: offending call: %s -> %s at %s:%i\n",
+			call, GL3_ErrorName( err ), file, line );
+		gl3_trace_errors++;
+	}
+}
+
+#define GL3_TRACE( call ) GL3_Trace_( ( call ), __FILE__, __LINE__ )
 
 static void GL3_LogGLInfo( void )
 {
@@ -453,12 +497,23 @@ static void GL3_CacheAdd( uint32_t key, int shader_type, int fog_stage, GLenum f
 static void GL3_ComputeCacheStamp( void )
 {
 	uint32_t h = 2166136261u;
+	int i;
 
 	h = GL3_HashString( h, qglGetString ? (const char *)qglGetString( GL_VENDOR ) : "" );
 	h = GL3_HashString( h, qglGetString ? (const char *)qglGetString( GL_RENDERER ) : "" );
 	h = GL3_HashString( h, qglGetString ? (const char *)qglGetString( GL_VERSION ) : "" );
 	h = GL3_HashString( h, va( "%d.%d/%d/%d", qglesMajorVersion, qglesMinorVersion,
 		(int)sizeof( vkUniform_t ), gl3_samples ) );
+
+	// A program binary IS the compiled shader source, so a change to the
+	// embedded GLSL must invalidate the cache. Stamping only the driver and the
+	// uniform size let a cached blob outlive the source it was built from, which
+	// would make a shader fix look like it had not been applied at all.
+	for ( i = 0; i < GL3_SHADER_COUNT; i++ ) {
+		h = GL3_HashString( h, gl3_shader_sources[i].name );
+		h = GL3_HashString( h, gl3_shader_sources[i].source );
+	}
+
 	gl3_cache_stamp = h;
 }
 
@@ -592,6 +647,11 @@ static void GL3_CacheStore( const gl3_program_t *prog )
 		return;
 
 	key = GL3_ProgramKey( prog->shader_type, prog->fog_stage );
+	// A program that came from the cache is stored again when it is first
+	// bound; without this check the table would gain one duplicate per program
+	// per run and eventually reject its own file.
+	if ( GL3_CacheFind( key ) )
+		return;
 	GL3_CacheAdd( key, prog->shader_type, prog->fog_stage, format, length, buf );
 }
 
@@ -634,6 +694,11 @@ static const char *GL3_ShaderSource( const char *name )
 		if ( !Q_stricmp( gl3_shader_sources[i].name, name ) )
 			return gl3_shader_sources[i].source;
 	}
+	// A missing entry used to be silent, which is how gamma.vert/bloom/blur/blend
+	// ended up absent from the embedded table while the passes quietly did
+	// nothing. Say it out loud.
+	ri.Printf( PRINT_WARNING, "GLES3: shader source '%s' is missing from the embedded table "
+	           "(%d entries) - the pass that needs it is disabled\n", name, GL3_SHADER_COUNT );
 	return NULL;
 }
 
@@ -673,7 +738,12 @@ static GLuint GL3_CompileShader( GLenum type, const char *source, const char *de
 	}
 
 	length = (GLint)strlen( text );
-	qglShaderSource( shader, 1, (const GLchar *const *)&text, &length );
+	{
+		// The loader matches the GLES prototype (const GLchar **), and the
+		// source buffer is engine-owned and never written through this pointer.
+		const GLchar *src = text;
+		qglShaderSource( shader, 1, &src, &length );
+	}
 	ri.Free( text );
 	qglCompileShader( shader );
 	qglGetShaderiv( shader, GL_COMPILE_STATUS, &status );
@@ -1134,6 +1204,8 @@ static void GL3_SetState( const Vk_Pipeline_Def *def )
 		qglDepthMask( GL_TRUE );
 		qglDepthFunc( GL_ALWAYS );
 	}
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "pipeline state: depth" );
 
 	if ( state_bits & ( GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS ) ) {
 		qglEnable( GL_BLEND );
@@ -1172,6 +1244,8 @@ static void GL3_SetState( const Vk_Pipeline_Def *def )
 	} else {
 		qglLineWidth( 1.0f );
 	}
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "pipeline state: offset/line" );
 
 	// Stencil shadows (r_shadows 2), same phases as the Vulkan pipelines.
 	if ( def->shadow_phase != SHADOW_DISABLED ) {
@@ -1194,8 +1268,13 @@ static void GL3_SetState( const Vk_Pipeline_Def *def )
 
 	if ( def->shader_type == TYPE_SIGNLE_TEXTURE_DF || def->depth_clear )
 		qglColorMask( GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "pipeline state: stencil/colour mask" );
 
 	qglFrontFace( GL_CW );	// Q3 default vertex order
+
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "pipeline state: front face" );
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,6 +1506,32 @@ static void GL3_CreateTargets( void )
 	vk.screenMap.color_image_view = (VkImageView)(uintptr_t)gl3_screenmap_color;
 }
 
+// Completeness of every off-screen target, stated once at init. A target that
+// is incomplete is not a draw failure: the driver rejects the whole render pass
+// and the composite then samples a texture nothing ever wrote, which looks
+// exactly like a black screen with a running game.
+static void GL3_LogTarget( const char *name, GLuint fbo, GLuint color, GLuint depth, int w, int h )
+{
+	GLenum status;
+
+	if ( !fbo ) {
+		ri.Printf( PRINT_WARNING, "GLES3: target %-9s : NOT CREATED\n", name );
+		return;
+	}
+
+	qglBindFramebuffer( GL_FRAMEBUFFER, fbo );
+	status = qglCheckFramebufferStatus( GL_FRAMEBUFFER );
+	qglBindFramebuffer( GL_FRAMEBUFFER, 0 );
+
+	if ( status == GL_FRAMEBUFFER_COMPLETE )
+		ri.Printf( PRINT_ALL, "GLES3: target %-9s : complete (%dx%d, colour=%u depth=%u)\n",
+			name, w, h, color, depth );
+	else
+		ri.Printf( PRINT_WARNING,
+			"GLES3: target %-9s : INCOMPLETE (0x%04x, %dx%d, colour=%u depth=%u) -- "
+			"its pass cannot render\n", name, (unsigned)status, w, h, color, depth );
+}
+
 // ---------------------------------------------------------------------------
 // Bloom (M4)
 //
@@ -1509,6 +1614,8 @@ static void GL3_BloomDraw( GLuint target, int w, int h, GLuint source )
 {
 	qglBindFramebuffer( GL_FRAMEBUFFER, gl3_bloom_fbo );
 	qglFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0 );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "bloom: attach target" );
 	qglViewport( 0, 0, w, h );
 	qglDisable( GL_SCISSOR_TEST );
 	qglDisable( GL_DEPTH_TEST );
@@ -1516,6 +1623,8 @@ static void GL3_BloomDraw( GLuint target, int w, int h, GLuint source )
 	qglActiveTexture( GL_TEXTURE0 );
 	qglBindTexture( GL_TEXTURE_2D, source );
 	GL3_DrawFullscreenQuad();
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "bloom: glDrawArrays" );
 }
 
 static void GL3_RunBloom( void )
@@ -1528,6 +1637,8 @@ static void GL3_RunBloom( void )
 
 	if ( !GL3_EnsureBloom() )
 		return;
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "bloom: targets/programs ready" );
 
 	// Extraction.
 	qglUseProgram( gl3_prog_extract );
@@ -1565,6 +1676,8 @@ static void GL3_RunBloom( void )
 	qglEnable( GL_BLEND );
 	qglBlendFunc( GL_ONE, GL_ONE );
 	GL3_DrawFullscreenQuad();
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "bloom: additive blend" );
 	qglDisable( GL_BLEND );
 	qglUseProgram( 0 );
 }
@@ -1682,6 +1795,9 @@ void vk_initialize( void )
 	gl3_context_lost = qfalse;
 	gl3_gl_errors = 0;
 	gl3_first_frame_checked = 0;
+	gl3_composite_reported = qfalse;
+	gl3_first_bad_call[0] = '\0';
+	gl3_trace_errors = 0;
 
 	vk.cmd = &gl3_cmd;
 	Com_Memset( &gl3_cmd, 0, sizeof( gl3_cmd ) );
@@ -1720,6 +1836,10 @@ void vk_initialize( void )
 	gl3_samples = GL3_ChooseSamples();
 	GL3_CreateMSAA();
 	GL3_CHECK( "create targets" );
+	GL3_LogTarget( "main", gl3_main_fbo, gl3_main_color, gl3_main_depth, gl3_width, gl3_height );
+	GL3_LogTarget( "screenMap", gl3_screenmap_fbo, gl3_screenmap_color, gl3_screenmap_depth, gl3_width, gl3_height );
+	if ( gl3_msaa_fbo )
+		GL3_LogTarget( "msaa", gl3_msaa_fbo, gl3_msaa_color, gl3_msaa_depth, gl3_width, gl3_height );
 	GL3_CreateGammaProgram();
 	GL3_CHECK( "gamma program" );
 
@@ -1779,10 +1899,29 @@ void vk_shutdown( refShutdownCode_t code )
 	GL3_DestroyBloom();
 
 	if ( gl3_gamma_program ) { qglDeleteProgram( gl3_gamma_program ); gl3_gamma_program = 0; }
+	if ( gl3_flare_prog ) { qglDeleteProgram( gl3_flare_prog ); gl3_flare_prog = 0; gl3_flare_mvp_loc = -1; }
 	if ( gl3_vao ) { qglDeleteVertexArrays( 1, &gl3_vao ); gl3_vao = 0; }
+	if ( gl3_gamma_vao ) { qglDeleteVertexArrays( 1, &gl3_gamma_vao ); gl3_gamma_vao = 0; }
 	if ( gl3_vbo ) { qglDeleteBuffers( 1, &gl3_vbo ); gl3_vbo = 0; }
 	if ( gl3_ibo ) { qglDeleteBuffers( 1, &gl3_ibo ); gl3_ibo = 0; }
 	if ( gl3_ubo ) { qglDeleteBuffers( 1, &gl3_ubo ); gl3_ubo = 0; }
+	if ( gl3_flare_vbo ) { qglDeleteBuffers( 1, &gl3_flare_vbo ); gl3_flare_vbo = 0; }
+	{
+		GLuint queries[GL3_MAX_FLARES];
+		int q, n = 0;
+
+		for ( q = 0; q < GL3_MAX_FLARES; q++ ) {
+			if ( gl3_flares[q].query )
+				queries[n++] = gl3_flares[q].query;
+			gl3_flares[q].query = 0;
+			gl3_flares[q].used = qfalse;
+			gl3_flares[q].queryPending = qfalse;
+			gl3_flares[q].visible = qfalse;
+		}
+		if ( n )
+			qglDeleteQueries( n, queries );
+	}
+	gl3_texture_count = 0;
 
 	if ( gl3_uniform_stage ) {
 		ri.Free( gl3_uniform_stage );
@@ -1842,6 +1981,15 @@ void vk_create_image( image_t *image, int width, int height, int mip_levels )
 {
 	GLuint tex = 0;
 
+	// Re-created images (the cinematic resize path) must not leak the old name.
+	if ( image->handle ) {
+		GLuint old = (GLuint)(uintptr_t)image->handle;
+		qglDeleteTextures( 1, &old );
+		image->handle = 0;
+		if ( gl3_texture_count > 0 )
+			gl3_texture_count--;
+	}
+
 	qglGenTextures( 1, &tex );
 	qglBindTexture( GL_TEXTURE_2D, tex );
 
@@ -1875,6 +2023,8 @@ void vk_create_image( image_t *image, int width, int height, int mip_levels )
 		qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min );
 		qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag );
 	}
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "glTexParameteri(image)" );
 
 	// The upload path provides the complete mip chain at once, so the storage is
 	// allocated there; only the size is recorded here.
@@ -1904,9 +2054,25 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height,
 	if ( update ) {
 		// Lightmap sub-uploads and cinematic frames write into an existing
 		// level.
+		// A subimage rectangle outside the allocated texture is GL_INVALID_VALUE,
+		// and glGetError only reports it at the next grouped check. Validate and
+		// name the mismatch once, then skip the upload.
+		if ( x < 0 || y < 0 || width <= 0 || height <= 0 ||
+		     x + width > image->uploadWidth || y + height > image->uploadHeight ) {
+			if ( !gl3_bad_upload_reported ) {
+				gl3_bad_upload_reported = qtrue;
+				ri.Printf( PRINT_WARNING,
+					"GLES3: image '%s' subimage %ix%i at %i,%i outside texture %ix%i -- upload skipped\n",
+					image->imgName, width, height, x, y, image->uploadWidth, image->uploadHeight );
+			}
+			qglBindTexture( GL_TEXTURE_2D, 0 );
+			return;
+		}
 		qglPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
 		qglTexSubImage2D( GL_TEXTURE_2D, 0, x, y, width, height,
 			GL_RGBA, GL_UNSIGNED_BYTE, pixels );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "glTexSubImage2D" );
 		qglBindTexture( GL_TEXTURE_2D, 0 );
 		return;
 	}
@@ -1922,6 +2088,8 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height,
 
 		qglTexImage2D( GL_TEXTURE_2D, level, GL_RGBA8, mw, mh, 0,
 			GL_RGBA, GL_UNSIGNED_BYTE, src );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "glTexImage2D" );
 
 		src += mip_size;
 		w /= 2;
@@ -2152,9 +2320,13 @@ static void GL3_BeginTarget( GLuint fbo, qboolean clear )
 		fbo = gl3_msaa_fbo;
 
 	qglBindFramebuffer( GL_FRAMEBUFFER, fbo );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "begin target: bind fbo" );
 	qglViewport( 0, 0, gl3_width, gl3_height );
 	qglScissor( 0, 0, gl3_width, gl3_height );
 	qglEnable( GL_SCISSOR_TEST );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "begin target: viewport/scissor" );
 
 	if ( clear ) {
 		qglClearColor( gl3_clear_color[0], gl3_clear_color[1], gl3_clear_color[2], gl3_clear_color[3] );
@@ -2162,8 +2334,12 @@ static void GL3_BeginTarget( GLuint fbo, qboolean clear )
 		qglClearStencil( 0 );
 		qglDepthMask( GL_TRUE );
 		qglStencilMask( 0xFF );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "begin target: clear setup" );
 		qglClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT );
 		qglDepthMask( GL_FALSE );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "begin target: glClear" );
 	}
 }
 
@@ -2208,9 +2384,13 @@ void vk_begin_frame( void )
 	gl3_screenmap_pending = GL3_FindScreenmapDrawsurfs();
 
 	qglBindVertexArray( gl3_vao );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "begin_frame: bind VAO" );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
 	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "begin_frame: bind buffers" );
 	Com_Memset( gl3_uniform_stage, 0, GL3_UNIFORM_STAGE_SIZE );
 
 	if ( gl3_screenmap_pending ) {
@@ -2236,10 +2416,14 @@ void vk_end_frame( void )
 		qglBindFramebuffer( GL_DRAW_FRAMEBUFFER, gl3_main_fbo );
 		qglBlitFramebuffer( 0, 0, gl3_width, gl3_height, 0, 0, gl3_width, gl3_height,
 			GL_COLOR_BUFFER_BIT, GL_NEAREST );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "end_frame: msaa resolve blit" );
 	}
 	qglBindFramebuffer( GL_FRAMEBUFFER, gl3_main_fbo );
 
 	GL3_RunBloom();
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "end_frame: bloom" );
 
 	qglBindFramebuffer( GL_FRAMEBUFFER, gl3_main_fbo );
 	gl3_frame_active = qfalse;
@@ -2247,28 +2431,58 @@ void vk_end_frame( void )
 
 void vk_present_frame( void )
 {
+	int dw = gl3_width, dh = gl3_height;
+
 	// Gamma composite: the scene lives in gl3_main_color; draw it to the
-	// default framebuffer with the converted gamma shader (no-op maths when
-	// r_gamma is 1, which it is by default).
+	// window with the converted gamma shader (no-op maths when r_gamma is 1,
+	// which it is by default).
+	//
+	// The default framebuffer MUST be bound here. vk_end_frame() leaves
+	// gl3_main_fbo bound, so a composite that inherited that binding would
+	// sample gl3_main_color while writing into the framebuffer it is attached
+	// to (a feedback loop) and the window would never be drawn at all: a black
+	// screen with a perfectly rendered scene behind it. The fallback blit below
+	// always bound 0; the shader path has to do the same.
+	GL3_PlatformDrawableSize( &dw, &dh );
+	if ( dw <= 0 || dh <= 0 ) {
+		dw = gl3_width;
+		dh = gl3_height;
+	}
+
+	qglBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	qglViewport( 0, 0, dw, dh );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "present: target drawable" );
+
+	// The composite owns its pipeline state. It must not inherit the last
+	// drawSurf's state: a stencil phase leaves GL_STENCIL_TEST enabled and a
+	// depth-fill/edge pass leaves the colour mask off, either of which discards
+	// every composite fragment and produces a black frame on its own.
 	qglDisable( GL_SCISSOR_TEST );
 	qglDisable( GL_DEPTH_TEST );
+	qglDisable( GL_STENCIL_TEST );
 	qglDisable( GL_BLEND );
 	qglDisable( GL_CULL_FACE );
-	{
-		// The window may be smaller than the render target when supersampling
-		// or r_renderScale is in use; the composite covers the drawable.
-		int dw = gl3_width, dh = gl3_height;
-		GL3_PlatformDrawableSize( &dw, &dh );
-		qglViewport( 0, 0, dw, dh );
-	}
+	qglColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
+	qglDepthMask( GL_FALSE );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "present: state" );
 
 	if ( gl3_first_frame_checked < 60 ) {
 		gl3_first_frame_checked++;
-		GL3_CHECK( "present" );
+		if ( gl3_first_frame_checked == 60 ) {
+			ri.Printf( PRINT_ALL, "GLES3: per-call probe closed after 60 frames "
+				"(grouped errors %d, per-call errors %d, first offender: %s)\n",
+				gl3_gl_errors, gl3_trace_errors,
+				gl3_first_bad_call[0] ? gl3_first_bad_call : "none" );
+		}
+		GL3_CHECK( "present (pre-composite)" );
 	}
 
 	if ( gl3_gamma_program ) {
 		qglUseProgram( gl3_gamma_program );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "composite: use gamma program" );
 		// Gamma constants are per-frame: r_gamma / r_greyscale / overbright can
 		// change without restarting the renderer.
 		if ( gl3_gamma_loc[0] >= 0 ) qglUniform1i( gl3_gamma_loc[0], 0 );
@@ -2280,21 +2494,49 @@ void vk_present_frame( void )
 		if ( gl3_gamma_loc[6] >= 0 ) qglUniform1i( gl3_gamma_loc[6], 255 );
 		if ( gl3_gamma_loc[7] >= 0 ) qglUniform1i( gl3_gamma_loc[7], 255 );
 		qglActiveTexture( GL_TEXTURE0 );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "composite: uniforms + unit 0" );
 		qglBindTexture( GL_TEXTURE_2D, gl3_main_color );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "composite: bind scene colour" );
 		qglBindVertexArray( gl3_gamma_vao );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "composite: bind empty VAO" );
 		qglDrawArrays( GL_TRIANGLE_STRIP, 0, 4 );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "composite: glDrawArrays" );
 		qglBindVertexArray( gl3_vao );
 		qglUseProgram( 0 );
+
+		if ( !gl3_composite_reported ) {
+			gl3_composite_reported = qtrue;
+			ri.Printf( PRINT_ALL,
+				"GLES3: composite: scene texture %u -> drawable %ux%u (program %u, "
+				"gamma %.2f, overbright %d)\n",
+				gl3_main_color, dw, dh, gl3_gamma_program, r_gamma->value, tr.overbrightBits );
+		}
 	} else {
-		// No gamma program: blit the colour target directly.
+		// No gamma program: blit the colour target directly. This is a
+		// documented fallback, so say it out loud instead of silently losing
+		// the gamma/overbright/dither maths.
 		qglBindFramebuffer( GL_READ_FRAMEBUFFER, gl3_main_fbo );
 		qglBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
 		qglBlitFramebuffer( 0, 0, gl3_width, gl3_height, 0, 0, gl3_width, gl3_height,
 			GL_COLOR_BUFFER_BIT, GL_NEAREST );
 		qglBindFramebuffer( GL_FRAMEBUFFER, 0 );
+		if ( !gl3_composite_reported ) {
+			gl3_composite_reported = qtrue;
+			ri.Printf( PRINT_WARNING,
+				"GLES3: gamma program is not available; blitting the scene target "
+				"directly (gamma/overbright/dither pass SKIPPED)\n" );
+		}
 	}
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "composite: done" );
 
 	GL3_PlatformSwapBuffers();
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "present: swap" );
 }
 
 // ---------------------------------------------------------------------------
@@ -2349,6 +2591,8 @@ void vk_bind_pipeline( uint32_t pipeline )
 		return;
 
 	qglUseProgram( prog->program );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "bind_pipeline: use program" );
 	GL3_SetState( def );
 
 	// Per-pipeline constants expressible as uniforms.
@@ -2420,20 +2664,28 @@ static void GL3_BindLightingGeometry( int bundle )
 	qglBindVertexArray( gl3_vao );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 	qglBufferData( GL_ARRAY_BUFFER, (GLsizeiptr)total, NULL, GL_STREAM_DRAW );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "lighting: glBufferData" );
 
 	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)( count * sizeof( vec4_t ) ), &tess.xyz[0] );
 	qglEnableVertexAttribArray( 0 );
 	qglVertexAttribPointer( 0, 4, GL_FLOAT, GL_FALSE, sizeof( vec4_t ), (const void *)(uintptr_t)offset );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "lighting: attr 0 (xyz)" );
 	offset = (uint32_t)PAD( offset + count * sizeof( vec4_t ), 4 );
 
 	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)( count * sizeof( vec2_t ) ), tess.svars.texcoordPtr[bundle] );
 	qglEnableVertexAttribArray( 1 );
 	qglVertexAttribPointer( 1, 2, GL_FLOAT, GL_FALSE, sizeof( vec2_t ), (const void *)(uintptr_t)offset );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "lighting: attr 1 (st)" );
 	offset = (uint32_t)PAD( offset + count * sizeof( vec2_t ), 4 );
 
 	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)( count * sizeof( vec4_t ) ), &tess.normal[0] );
 	qglEnableVertexAttribArray( 2 );
 	qglVertexAttribPointer( 2, 4, GL_FLOAT, GL_FALSE, sizeof( vec4_t ), (const void *)(uintptr_t)offset );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "lighting: attr 2 (normal)" );
 }
 
 // Tessellation flags -> vertex attribute set. The front end emits exactly the
@@ -2479,12 +2731,18 @@ static void GL3_BindTessellation( void )
 	qglBindVertexArray( gl3_vao );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 	qglBufferData( GL_ARRAY_BUFFER, total ? (GLsizeiptr)total : 4, NULL, GL_STREAM_DRAW );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "attributes: glBufferData" );
 
 #define GL3_ATTR( loc, n, type, ptr, elemsize ) do { \
 		GLsizeiptr bytes = (GLsizeiptr)count * (elemsize); \
 		qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, bytes, (const void *)( ptr ) ); \
+		if ( gl3_first_frame_checked < 60 ) \
+			GL3_Trace_( va( "attr %d: glBufferSubData", (loc) ), __FILE__, __LINE__ ); \
 		qglEnableVertexAttribArray( loc ); \
 		qglVertexAttribPointer( loc, ( n ), ( type ), GL_FALSE, (GLsizei)( elemsize ), (const void *)(uintptr_t)offset ); \
+		if ( gl3_first_frame_checked < 60 ) \
+			GL3_Trace_( va( "attr %d: glVertexAttribPointer", (loc) ), __FILE__, __LINE__ ); \
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 ); \
 	} while ( 0 )
 
@@ -2513,11 +2771,15 @@ void vk_bind_index_ext( const int numIndexes, const uint32_t *indexes )
 	}
 
 	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "bind_index: glBindBuffer" );
 	qglBufferData( GL_ELEMENT_ARRAY_BUFFER, numIndexes * (int)sizeof( glIndex_t ),
 		indexes, GL_STREAM_DRAW );
 	gl3_cmd.num_indexes = numIndexes;
-	if ( gl3_first_frame_checked < 60 )
+	if ( gl3_first_frame_checked < 60 ) {
+		GL3_TRACE( "bind_index: glBufferData" );
 		GL3_CHECK( "bind index" );
+	}
 }
 
 uint32_t vk_tess_index( uint32_t numIndexes, const void *src )
@@ -2563,8 +2825,14 @@ static void GL3_UploadUniforms( void )
 		offset = 0;
 
 	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "uniforms: glBindBuffer" );
 	qglBufferSubData( GL_UNIFORM_BUFFER, 0, (GLsizeiptr)size, gl3_uniform_stage + offset );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "uniforms: glBufferSubData" );
 	qglBindBufferBase( GL_UNIFORM_BUFFER, 0, gl3_ubo );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "uniforms: glBindBufferBase" );
 }
 
 void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
@@ -2593,11 +2861,15 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 	}
 
 	GL3_UpdateViewport( depth_range );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "draw: viewport/scissor" );
 
 	// Texture units: the front end bound image descriptors by role.
 	GL3_BindTextureUnit( 0, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE0] );
 	GL3_BindTextureUnit( 1, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE1] );
 	GL3_BindTextureUnit( 2, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE2] );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "draw: texture units" );
 
 	if ( def->fog_stage ) {
 		// Deterministic fog source, not a heuristic: the front end records the
@@ -2617,29 +2889,39 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 		qglUniformMatrix4fv( prog->loc_mvp, 1, GL_FALSE, gl3_mvp );
 
 	GL3_UploadUniforms();
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "draw: mvp + uniform buffer" );
 
 	// The program is current from vk_bind_pipeline(); set the sampler units
 	// explicitly so a driver that ignores layout(binding=) still samples the
 	// right textures.
 	qglUseProgram( prog->program );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "draw: use program" );
 
 	if ( prog->loc_texture0 >= 0 ) qglUniform1i( prog->loc_texture0, 0 );
 	if ( prog->loc_texture1 >= 0 ) qglUniform1i( prog->loc_texture1, 1 );
 	if ( prog->loc_texture2 >= 0 ) qglUniform1i( prog->loc_texture2, 2 );
 	if ( prog->loc_fog_texture >= 0 ) qglUniform1i( prog->loc_fog_texture, 3 );
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "draw: sampler units" );
 
 	if ( def->shader_type == TYPE_FOG_ONLY ) {
 		// Fullscreen quad, no attributes: the converted fog.vert uses
 		// gl_VertexID, so a plain 4-vertex strip is all it needs. GLES has no
 		// default VAO, so a real empty VAO must be current.
 		qglBindVertexArray( gl3_gamma_vao );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "draw: fog-only VAO" );
 		qglDrawArrays( GL_TRIANGLE_STRIP, 0, 4 );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "draw: fog-only glDrawArrays" );
 		qglBindVertexArray( gl3_vao );
 		return;
 	}
 
 	if ( gl3_first_frame_checked < 60 )
-		GL3_CHECK( "draw: state" );
+		GL3_CHECK( "draw: state into attributes" );
 
 	if ( def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING ||
 	     def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR ) {
@@ -2654,12 +2936,19 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 	} else {
 		GL3_BindTessellation();
 	}
+	if ( gl3_first_frame_checked < 60 )
+		GL3_TRACE( "draw: attributes" );
 
 	if ( indexed ) {
-		if ( gl3_cmd.num_indexes > 0 )
+		if ( gl3_cmd.num_indexes > 0 ) {
 			qglDrawElements( GL_TRIANGLES, gl3_cmd.num_indexes, GL_UNSIGNED_INT, NULL );
+			if ( gl3_first_frame_checked < 60 )
+				GL3_TRACE( "draw: glDrawElements" );
+		}
 	} else if ( tess.numVertexes > 0 ) {
 		qglDrawArrays( GL_TRIANGLES, 0, tess.numVertexes );
+		if ( gl3_first_frame_checked < 60 )
+			GL3_TRACE( "draw: glDrawArrays" );
 	}
 }
 
@@ -3024,7 +3313,7 @@ void RB_RenderFlares( void )
 	int i;
 	GLboolean projection2D;
 
-	if ( !r_flares->integer || !gl3_flares )
+	if ( !r_flares->integer )
 		return;
 	if ( vk.renderPassIndex == RENDER_PASS_SCREENMAP || backEnd.isHyperspace )
 		return;

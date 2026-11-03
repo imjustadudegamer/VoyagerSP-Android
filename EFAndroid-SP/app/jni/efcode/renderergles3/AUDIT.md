@@ -3,14 +3,17 @@
 Status: **implementation in progress, Android only.** The module now compiles
 the *same* EF1 front end as the Vulkan module (`renderervk/tr_*.c`, unmodified)
 and supplies the drawing backend (`gl3_backend.c`) plus the ported EF2 GL layer.
-It still reports `renderer_backend_ready() == 0`: nothing has ever been
-executed, so the menu must not offer it and `GetRefAPI` returns NULL, which makes
-the client fall back to Vulkan (see "Load/fallback contract" below). Linux does
-not build this module at all — the desktop stays Vulkan-only.
+It still reports `renderer_backend_ready() == 0` on purpose: the module has now
+been run on one device (Pixel 8 / Mali-G715, see §5c) but is not ready to be
+offered, so the video menu lists Vulkan only and `GetRefAPI` returns NULL unless
+the documented opt-in (`gles3_forceReady 1`) is set; the client then falls back
+to Vulkan automatically if the module is missing or refuses (see "Load/fallback
+contract" below). Linux does not build this module at all — the desktop stays
+Vulkan-only.
 
-Milestone state (see the end of this file for the detailed list): M1 (context /
-frame loop / present) and the M2/M3 drawing path are written; bloom, MSAA,
-r_smp, flares and full readback remain.
+Milestone state (M1–M5 are written; §5c lists what the first device runs found
+and what was fixed): the module is at the point where every pass is implemented
+and the remaining work is device verification, not missing code.
 
 This document is the delta that has to be understood before writing backend
 code. It was written before the port, deliberately.
@@ -147,11 +150,57 @@ implementations for the parts listed under "missing".
 | M4 post-process | complete: offscreen colour+depth, multisampled main target + resolve honouring `r_ext_multisample` (Mali/PowerVR gated, as the Android port documents), bloom extract/blur/blend chain with the Vulkan constants (threshold/mode/modulate/intensity), gamma composite after bloom, screenshots and save-thumbnail via a general-size readback (full target read + nearest resample to the requested rectangle), cinematic/Bink upload through `vk_upload_image_data(update=qtrue)`. |
 | M5 the rest | complete: `r_smp` single-threaded by explicit decision (forced off with a printed reason), flares via `GL_ANY_SAMPLES_PASSED` occlusion queries (one 1px draw + query per flare per frame, one-frame latency like Vulkan), context-loss recovery through `GL_CONTEXT_LOST` + the client's existing teardown/recreate loop, program binary cache (`glGetProgramBinary`/`glProgramBinary`, disk file under `fs_homepath`, stamp-validated, atomic write, source fallback) with a prewarm sweep, and per-pixel lighting reachable (`r_dlightMode` no longer forced; fog/dlight/lighting pipeline defs created). |
 
-Known gaps that a first launch will hit if the module is selected:
-bloom is ignored with a warning; MSAA is ignored; `r_smp` must stay 0;
-flares do nothing; the `glReadPixels` capture path assumes the render target
-matches `gls.captureWidth/Height` (true with the shipped `r_renderScale 0`,
-`r_ext_supersample 0`).
+Known gaps that a first launch will still hit: the module is unverified beyond
+two device runs; the static world VBO cache is deliberately absent (dynamic
+tessellation path, `vk_alloc_vbo` returns qfalse); the bloom ping-pong is
+sequential rather than Vulkan's descriptor-set rotation; the program cache was
+never exercised by a real run before 1.3.5; and the capture path assumes the
+render target matches `gls.captureWidth/Height` (true with the shipped
+`r_renderScale 0`, `r_ext_supersample 0`).
+
+## 5c. Device-log delta: 1.3.3 → 1.3.5
+
+What the Pixel 8 / Mali-G715 runs reported, and what changed.
+
+**1.3.3 — `no gamma pass`, picture visible but wrong colours, two GL errors per
+frame.** The cinematic/gamma/bloom shaders were missing from the embedded table
+(`embed_shaders.py` had a hand-written allowlist), so `GL3_ShaderSource`
+returned NULL for them.
+
+**1.3.4 — `gamma pass on`, screen pure black, same two GL errors.** Black is a
+composite bug with two independent causes, both fixed here:
+
+1. `vk_present_frame` never bound the default framebuffer. `vk_end_frame`
+   leaves `gl3_main_fbo` bound, so the composite sampled `gl3_main_color` while
+   drawing into the framebuffer that texture is attached to (a feedback loop)
+   and the window was never written at all. The blit fallback always bound
+   framebuffer 0, which is exactly why 1.3.3 still showed a (wrong-coloured)
+   picture: it took the fallback path.
+2. The composite inherited the last drawSurf's pipeline state. A stencil phase
+   leaves `GL_STENCIL_TEST` enabled and an edge/depth-fill pass leaves the
+   colour mask off; either discards every composite fragment on its own. The
+   pass now disables stencil/depth/scissor/blend/cull and sets
+   `colorMask(1,1,1,1)`, `depthMask(false)` before drawing.
+
+**The remaining `GL_INVALID_VALUE`** is now pinned by a temporary per-call probe
+(`GL3_TRACE`, first 60 frames): it prints the *name of the call* plus `file:line`
+immediately after the offending call and once more as
+`FIRST offending call: ...`. `GL3_CHECK` additionally prints the bindings on the
+first grouped error (`fbo/vao/program/pipeline/frame`). The probe is deliberately
+temporary: once the call is known it is removed and only the grouped checks
+remain. `glUseProgram` (invalid name) and `glBufferSubData` (range beyond the
+store) are the only ES-3 calls in the draw path that can raise
+`GL_INVALID_VALUE` — `glDrawElements`/`glDrawArrays` raise it only for a
+negative count — so the probe's answer is one of those, not "any GL call".
+
+Two further correctness fixes came out of reading the same paths:
+
+* the program binary cache's stamp now hashes the embedded shader sources, so
+  a shader change can no longer be served a stale binary compiled from the old
+  source (this is what made the 1.3.4 embed fix look unapplied on a warm cache);
+  entries are de-duplicated on store so repeated runs cannot fill the table;
+* `vk_shutdown` released neither `gl3_gamma_vao`, the flare VBO, the flare
+  query objects nor the flare program, leaking them on every vid_restart.
 
 ## 5b. What is missing (the original plan, kept for the remaining work)
 
