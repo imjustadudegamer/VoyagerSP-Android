@@ -254,3 +254,46 @@ The last line is for the FMV, which is *not* part of this bug: `<cinematic>` is
 a single-stage, single-bundle shader (`CreateInternalShaders` in tr_shader.c),
 so it never touches input 3. If the movie still looks wrong while the world is
 right, send that line plus the texture size it names.
+
+## 9. 1.3.7 — every textured draw became one texel (the 1.3.6 regression)
+
+1.3.6's new binder did `consumed = flags & mask`, mixing the front end's
+`TESS_*` bit set with the program's attribute-location bitmask (built as
+`1u << loc`). Only `TESS_XYZ` and `TESS_RGBA0` share a bit position with their
+locations, so every texcoord input was dropped: for a single-texture 2D stage
+`flags = 0x13`, `mask = 0x7`, `consumed = 0x3` — no `TESS_ST0`. The texcoord
+array was disabled and the shader sampled `(0,0)` of each texture. Font-atlas
+texel `(0,0)` is opaque white (the atlas is RGB=255 with glyph coverage in
+alpha), so text rows became solid white bars; the menu art's `(0,0)` is black,
+so the picture area went black. Solid untextured geometry never samples, hence
+the correct LCARS panels next to the broken text.
+
+The binder now resolves the intersection per input through `gl3_attr_defs[]`
+(`( flags & a->flag ) && ( mask & (1u << a->loc) )`) and keeps the result in
+`TESS_*` bits. `flags`/`mask` are never ANDed as raw integers again.
+
+New one-shot lines (first 2D draw and first world draw only):
+
+```
+GLES3: draw probe (2D): program=.. type=.. fog=.. count=.. flags=0x.. mask=0x.. consumed=0x..
+GLES3:   attr 0 in_position   : src=array bytes=.. enabled=1 size=4 type=0x1406 stride=16 offset=..
+GLES3:   attr 1 in_color0     : src=array bytes=.. enabled=1 size=4 type=0x1401 stride=4 offset=..
+GLES3:   attr 2 in_tex_coord0 : src=array bytes=.. enabled=1 size=2 type=0x1406 stride=8 offset=..
+GLES3:   unit 0 texture0     : uniform=0 tex=.. 'fonts/fontImage_0_..' level0=256x256 levels=1 min=0x2601 mag=0x2601
+```
+
+What to check:
+
+* `consumed` must contain `0x10` (`TESS_ST0`) for a textured 2D draw and
+  `0x10|0x20` (`TESS_ST0|TESS_ST1`) for a two-bundle world draw.
+* `in_tex_coord0` must be `enabled=1 ... stride=8`; "declared but NOT supplied
+  by this stage" is the 1.3.6 failure.
+* unit 0's texture must be the font/art image (not `*white` or `*default`) and
+  `uniform` must be `0`; `levels` must be at least 1.
+* The world probe must show the sampler unit and the texture each unit holds;
+  if a world draw still looks flat while `consumed` is right, that line pair is
+  what identifies the wrong unit/texture.
+
+If text is still wrong with `consumed` correct, send both probe blocks plus the
+screenshot; the next question is per-glyph UVs (the probe's `stride`/`src`
+already covers the attribute side) rather than texture selection.

@@ -22,7 +22,7 @@ root, for more details.
  *        /usr/include/GLES3/gl32.h (core in a later ES than the set above)
  *        renderercommon/qgl.h (for the names already carried there)
  * GLES 3.0 core entry points not already carried by the shared lists: 151
- * entry points core only in a later ES that the renderer calls: 1
+ * entry points core only in a later ES that the renderer calls: 2
  *
  * Every name here is loaded by qgl_gles3.c through SDL_GL_GetProcAddress
  * and, when the context does not provide it, replaced by a trap that
@@ -190,6 +190,9 @@ root, for more details.
 
 #define QGL_GLES3_32_PROCS \
 	GLE(void, DrawElementsBaseVertex, GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex) \
+	/* EF1 port: ES 3.1 core, bound optionally (trapped if the context lacks
+	   it). The draw probe uses it for real level count/size of a texture. */ \
+	GLE(void, GetTexLevelParameteriv, GLenum target, GLint level, GLenum pname, GLint *params) \
 	/* end QGL_GLES3_32_PROCS */
 
 #define QGL_EXT_buffer_storage_PROCS \

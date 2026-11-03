@@ -252,6 +252,86 @@ movie — never enable attribute 3 and were unaffected, which is exactly the
 split the user saw. The FMV is therefore *not* explained by this bug; its
 first frame is now logged (`cinematic frame: WxH into '<name>' (texture WxH)`).
 
+**Correction (1.3.7):** the last paragraph's split was wrong. 1.3.6's
+`flags & mask` also dropped `TESS_ST0` from every single-bundle stage, so the
+"unaffected" fonts and menu art were in fact the worst hit. See §5e.
+
+## 5e. 1.3.7 — TESS flags and attribute locations are different encodings
+
+1.3.6 intersected the front end's tess flags with the program's declared
+attribute locations as raw bits:
+
+```c
+consumed = flags & mask;   /* WRONG: two encodings */
+```
+
+`flags` is the `TESS_*` set from `renderervk/vk.h`:
+
+```
+TESS_XYZ=1  TESS_RGBA0=2  TESS_RGBA1=4  TESS_RGBA2=8
+TESS_ST0=16 TESS_ST1=32   TESS_ST2=64   TESS_NNN=128
+```
+
+and `mask` (`GL3_ProbeAttribMask`) is one bit per *location*, built as
+`1u << loc`: loc 0 position, 1 colour0, 2 ST0, 3 ST1, 4 ST2, 5 normal,
+6 colour1, 7 colour2. Only `TESS_XYZ` and `TESS_RGBA0` happen to share a bit
+position with their locations. Everything else collides: `TESS_ST0` (bit 4)
+reads as loc 4, `TESS_RGBA1` (bit 2) as loc 2, and so on.
+
+A single-texture 2D stage (fonts, LCARS art, HUD) advertises `tessFlags` that
+contain `TESS_ST0`; its linked program declares locs 0,1,2 and so has
+`mask = 0x7`. `0x13 & 0x7 = 0x3`: position and colour survive, `TESS_ST0` is
+gone. The binder then took the "declared but not supplied" branch and called
+`glDisableVertexAttribArray(2)`, so `in_tex_coord0` fell back to the generic
+default `(s,t) = (0,0)` and every glyph/panel/background quad sampled texel
+`(0,0)` of its texture. The font atlas stores RGB=255 everywhere and puts the
+glyph coverage in alpha, so the constant-texel font quads came out as solid
+white bars; the menu background's `(0,0)` texel is black, hence the black
+picture area. Untextured geometry never reads a sampler, which is why the
+panels and bars kept their correct solid colours — the exact split in the
+1.3.6 screenshot (2400x1080, Pixel 8 / Mali-G715).
+
+The fix iterates the same `gl3_attr_defs[]` table and compares each input on
+its own two fields, so the result is expressed in `TESS_*` bits:
+
+```c
+consumed = 0;
+for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+    const gl3_attr_def_t *a = &gl3_attr_defs[i];
+    if ( ( flags & a->flag ) && ( mask & ( 1u << a->loc ) ) )
+        consumed |= a->flag;
+}
+if ( mask & ( 1u << 0 ) ) consumed |= TESS_XYZ;   /* tess.xyz always valid */
+```
+
+`flags` and `mask` are never ANDed as raw values again. This also repairs the
+world path: a two-bundle stage previously lost *both* UV sets; an env/fog
+permutation lost ST0 and could feed ST1's flag into the normal's location.
+
+Verification added (`GLES3: draw probe (2D|world)`): once for the first 2D draw
+and once for the first world draw, the backend prints the program, flags, mask,
+the resolved `consumed` set, every input's source pointer/byte count and the
+live VAO state, then each sampler uniform value against the texture actually
+bound to units 0–3 (name from `tr.images`, real level-0 size, level count and
+min/mag filter from GL). Expected after the fix for a 2D GUI draw:
+
+```
+GLES3: draw probe (2D): program=.. type=.. count=.. flags=0x.. mask=0x7 consumed=0x13
+GLES3:   attr 0 in_position   : src=array bytes=...
+GLES3:   attr 1 in_color0     : src=array bytes=...
+GLES3:   attr 2 in_tex_coord0 : src=array bytes=... enabled=1 size=2 type=0x1406 stride=8
+GLES3:   unit 0 texture0     : uniform=0 tex=.. 'fonts/fontImage_..' level0=256x256 levels=1 min=0x2601
+```
+
+`consumed` without `0x10` (TESS_ST0), or `in_tex_coord0` reported as "declared
+but NOT supplied", is the 1.3.6 failure and must not recur. Texture upload was
+re-checked independently and was not part of the fault: `tr_image.c` always
+passes `mip_levels >= 1`, the upload loop creates level 0 before any mip, and
+`GL3_CreateImage` downgrades a mipmap min filter when `IMGFLAG_MIPMAP` is
+absent, so no incomplete texture can explain the flat texel. Sampler uniforms
+are re-asserted per draw and each unit is bound through `glActiveTexture`, so
+the unit-0 scene texture from the composite cannot leak into a draw.
+
 ## 5b. What is missing (the original plan, kept for the remaining work)
 
 1. **Backend layer** (`gl3_backend.c`): implement the drawing interface the

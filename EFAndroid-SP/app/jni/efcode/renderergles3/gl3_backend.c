@@ -109,6 +109,8 @@ static uint32_t			gl3_vbo_size;		// bytes actually in the store
 static byte				*gl3_zero_attr;		// zero source for an input with no front-end array
 static qboolean			gl3_attr_anomaly_reported;
 static qboolean			gl3_attr_layout_logged;	// first multi-texture draw, once
+static qboolean			gl3_drawprobe_2d;		// first 2D draw: inputs + samplers, once
+static qboolean			gl3_drawprobe_world;	// first world draw: inputs + samplers, once
 
 static GLuint			gl3_main_fbo;
 static GLuint			gl3_main_color;
@@ -904,6 +906,142 @@ static uint32_t GL3_ProbeAttribMask( GLuint program )
 			mask |= ( 1u << loc );
 	}
 	return mask;
+}
+
+// One-shot evidence for "every textured draw is a flat colour". For the first
+// 2D draw and the first world draw, print what the binder fed each shader
+// input and what each sampler unit actually points at. A draw that samples one
+// texel has either no texcoord attribute or the wrong texture bound; this line
+// pair answers both from the device log instead of from a guess.
+static const char *GL3_TextureInfo( GLuint tex, int *w, int *h, int *levels,
+	GLint *minf, GLint *magf )
+{
+	static char name[64];
+	int i;
+
+	name[0] = '\0';
+	*w = *h = *levels = 0;
+	*minf = *magf = 0;
+
+	if ( !tex )
+		return "(none)";
+
+	for ( i = 0; i < tr.numImages; i++ ) {
+		if ( (GLuint)(uintptr_t)tr.images[i]->handle == tex ) {
+			Q_strncpyz( name, tr.images[i]->imgName, sizeof( name ) );
+			break;
+		}
+	}
+
+	// The GL side is authoritative: level 0 width/height and the filter the
+	// texture really has, not what the upload path intended.
+	qglGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, w );
+	qglGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, h );
+	qglGetTexParameteriv( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minf );
+	qglGetTexParameteriv( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magf );
+
+	for ( i = 0; i < 16; i++ ) {
+		GLint lw = 0, lh = 0;
+
+		qglGetTexLevelParameteriv( GL_TEXTURE_2D, i, GL_TEXTURE_WIDTH, &lw );
+		qglGetTexLevelParameteriv( GL_TEXTURE_2D, i, GL_TEXTURE_HEIGHT, &lh );
+		if ( lw <= 0 || lh <= 0 )
+			break;
+		(*levels)++;
+		if ( lw == 1 && lh == 1 )
+			break;
+	}
+
+	return name[0] ? name : "(unnamed)";
+}
+
+static void GL3_DrawProbe( const gl3_program_t *prog, int count, uint32_t flags,
+	uint32_t mask, uint32_t consumed )
+{
+	static const char *sampler_names[4] = { "texture0", "texture1", "texture2", "fog_texture" };
+	GLint sampler_loc[4];
+	qboolean *done;
+	const char *kind;
+	int i;
+
+	if ( !prog || !prog->program )
+		return;
+
+	// Only a permutation that reads a texture coordinate can show the fault
+	// this probe exists for. The first 2D draw of a frame is often an
+	// untextured colour panel or the depth-fill pass; probing that would spend
+	// the slot without recording a sampler at all.
+	if ( !( mask & ( ( 1u << 2 ) | ( 1u << 3 ) | ( 1u << 4 ) | ( 1u << 5 ) ) ) )
+		return;
+
+	kind = backEnd.projection2D ? "2D" : "world";
+	done = backEnd.projection2D ? &gl3_drawprobe_2d : &gl3_drawprobe_world;
+	if ( *done )
+		return;
+	*done = qtrue;
+
+	ri.Printf( PRINT_ALL, "GLES3: draw probe (%s): program=%u type=%d fog=%d count=%d "
+		"flags=0x%x mask=0x%x consumed=0x%x\n",
+		kind, prog->program, prog->shader_type, prog->fog_stage, count,
+		flags, mask, consumed );
+
+	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+		const gl3_attr_def_t *a = &gl3_attr_defs[i];
+		qboolean declared = ( mask & ( 1u << a->loc ) ) != 0;
+		qboolean fed = ( consumed & a->flag ) != 0;
+		GLint enabled = 0, size = 0, type = 0, stride = 0;
+		void *pointer = NULL;
+		const void *source;
+
+		if ( !declared && !fed )
+			continue;
+
+		if ( !fed ) {
+			ri.Printf( PRINT_ALL, "GLES3:   attr %d %-14s: declared but NOT supplied by this "
+				"stage -- array disabled, shader reads the generic default\n",
+				a->loc, a->name );
+			continue;
+		}
+
+		source = GL3_AttrSource( a->loc );
+		qglGetVertexAttribiv( a->loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled );
+		qglGetVertexAttribiv( a->loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size );
+		qglGetVertexAttribiv( a->loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type );
+		qglGetVertexAttribiv( a->loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride );
+		qglGetVertexAttribPointerv( a->loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pointer );
+
+		ri.Printf( PRINT_ALL, "GLES3:   attr %d %-14s: src=%s bytes=%d enabled=%d "
+			"size=%d type=0x%x stride=%d offset=%u\n",
+			a->loc, a->name, source ? "array" : "NULL",
+			count * (int)a->stride, enabled, size, (unsigned)type, stride,
+			(unsigned)(GLintptr)(uintptr_t)pointer );
+	}
+
+	sampler_loc[0] = prog->loc_texture0;
+	sampler_loc[1] = prog->loc_texture1;
+	sampler_loc[2] = prog->loc_texture2;
+	sampler_loc[3] = prog->loc_fog_texture;
+
+	qglUseProgram( prog->program );
+	for ( i = 0; i < 4; i++ ) {
+		GLuint tex;
+		GLint binding = 0, unit = -1, w = 0, h = 0, levels = 0, minf = 0, magf = 0;
+		const char *name;
+
+		if ( sampler_loc[i] >= 0 )
+			qglGetUniformiv( prog->program, sampler_loc[i], &unit );
+
+		qglActiveTexture( GL_TEXTURE0 + i );
+		qglGetIntegerv( GL_TEXTURE_BINDING_2D, &binding );
+		tex = (GLuint)binding;
+		name = GL3_TextureInfo( tex, &w, &h, &levels, &minf, &magf );
+
+		ri.Printf( PRINT_ALL, "GLES3:   unit %d %-11s: uniform=%d tex=%u '%s' "
+			"level0=%dx%d levels=%d min=0x%x mag=0x%x\n",
+			i, sampler_names[i], unit, tex, name, w, h, levels,
+			(unsigned)minf, (unsigned)magf );
+	}
+	qglActiveTexture( GL_TEXTURE0 );
 }
 
 typedef struct {
@@ -2895,7 +3033,26 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 	if ( count <= 0 )
 		return;
 
-	consumed = flags & mask;
+	// `flags` and `mask` are not the same encoding and must never be ANDed.
+	// flags is the front end's TESS_* set (XYZ=1, RGBA0=2, RGBA1=4, RGBA2=8,
+	// ST0=16, ST1=32, ST2=64, NNN=128); mask is one bit per attribute
+	// *location* (in_position=0 ... in_color2=7), built as 1u << loc in
+	// GL3_ProbeAttribMask. Only XYZ and RGBA0 happen to share a bit position,
+	// so `flags & mask` kept position and colour and silently dropped every
+	// texcoord: a single-texture 2D stage has mask = 0x7 (locs 0,1,2) and
+	// flags = 0x13 (XYZ|RGBA0|ST0), and 0x13 & 0x7 = 0x3 -- no TESS_ST0. The
+	// texcoord array was then disabled, so the shader read the generic
+	// default (s,t) = (0,0) and every textured quad sampled one texel: white
+	// bars where the font atlas' (0,0) is white, black where the art's is
+	// black. The intersection is done per input, using the table's own two
+	// fields (TESS bit for the front end, location for the program).
+	consumed = 0;
+	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+		const gl3_attr_def_t *a = &gl3_attr_defs[i];
+
+		if ( ( flags & a->flag ) && ( mask & ( 1u << a->loc ) ) )
+			consumed |= a->flag;
+	}
 
 	// Position is the one input whose source (tess.xyz) is always valid for the
 	// current tessellation, and every vertex shader that declares it needs it.
@@ -2919,6 +3076,7 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 			if ( mask & ( 1u << gl3_attr_defs[i].loc ) )
 				qglDisableVertexAttribArray( gl3_attr_defs[i].loc );
 		}
+		GL3_DrawProbe( prog, count, flags, mask, consumed );
 		return;
 	}
 
@@ -3002,6 +3160,8 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
 	}
+
+	GL3_DrawProbe( prog, count, flags, mask, consumed );
 }
 
 void vk_bind_index( void )

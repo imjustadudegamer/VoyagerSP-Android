@@ -46,6 +46,14 @@ root, for more details.
 #ifndef GL_TEXTURE_1D
 #define GL_TEXTURE_1D 0x0DE0
 #endif
+// EF1 port: glGetTexLevelParameteriv's pnames live in the ES 3.1 header, which
+// this module does not include; the enums are identical and stable.
+#ifndef GL_TEXTURE_WIDTH
+#define GL_TEXTURE_WIDTH 0x1000
+#endif
+#ifndef GL_TEXTURE_HEIGHT
+#define GL_TEXTURE_HEIGHT 0x1001
+#endif
 #ifndef GL_TEXTURE_3D
 #define GL_TEXTURE_3D 0x806F
 #endif
