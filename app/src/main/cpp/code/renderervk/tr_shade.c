@@ -76,7 +76,12 @@ static void R_BindAnimatedImage( const textureBundle_t *bundle ) {
 		// tricorder/LCARS animated screens sampled the previous surface and then
 		// leaked their own frame into every later stage that did not rebind.
 		// Bind the frame the upload just produced.
+#ifdef USE_GLES3_BACKEND
+		// GLES3 only: keep the Vulkan renderer byte-identical until it is
+		// separately verified on device. The Vulkan descriptor-slot contract is
+		// audited by tools/check-renderer-seams.sh.
 		GL_Bind( bundle->image[0] );
+#endif
 		return;
 	}
 
