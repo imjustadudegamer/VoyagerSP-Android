@@ -49,7 +49,7 @@ GLES3: version  : OpenGL ES 3.2 ... (ES 3,2)
 GLES3: config   : 1920x1080 depth=24 stencil=8 multisample=0 (samples=1) fbo=1
 GLES3: extensions: ...
 GLES3: target main      : complete (1920x1080, colour=.., depth=..)
-GLES3: target screenMap : complete (1920x1080, colour=.., depth=..)
+GLES3: target screenMap : complete (120x67, colour=.., depth=..)   <- 1/16 per axis, like Vulkan
 GLES3: backend initialized (1920x1080, gamma pass on, programs=N)
 ```
 (`programs=0` at this point is normal: programs compile on first bind. A
@@ -65,6 +65,59 @@ Acceptance, from the log alone:
 * no `GLES3: <GL error name> at <pass> (gl3_backend.c)` — the sweep names the
   pass that raised it and prints at most 16 lines;
 * at most one `GLES3: image '...' subimage ... outside texture ...` per session.
+
+## 2a. 1.3.10 acceptance — depth, 2D and lighting (read this first)
+
+Four things to check on the first run of this build, in this order. None of
+them needs a console command beyond the log.
+
+**1. Depth / z-fighting (the clip-space fix).** Walk up to a wall with a decal,
+a fence/grate and a distant corridor in view. Distant, nearly coplanar surfaces
+must not shimmer, and the world must still be drawn with the correct near/far
+clipping (nothing vanishes at the far plane). The projection is now the GL
+[-1,1] one in reversed order; the whole 24-bit depth buffer is used instead of
+its upper half. If the picture is unchanged in depth *and* the z-fighting is
+gone, that is the expected result. If the world is suddenly inverted in depth
+(everything drawn back-to-front / the near wall hidden behind the far one), the
+sign of `R_SetupProjectionZ()`'s GLES3 branch is wrong — report it, do not
+patch it locally.
+
+**2. 2D after the 3D scene.** Load a map and look at the HUD (health/ammo) and
+the touch controls. Both must be on top of the world. The backend now resolves
+MSAA and binds the main colour target at the first 2D draw of the frame
+(`GL3_Begin2DPhase`), and the 2D mvp is recomputed from the projection mode in
+force, so neither a stale render target nor a stale matrix can hide them. If 2D
+is still missing, `gfxinfo` (or `r_speeds 1`) in-game and the same view under
+`renderer vulkan` is the discriminator:
+
+* same 2D batch/vertex counts in both, but nothing on screen -> the fragments
+  are being rejected (report the counts);
+* the GLES3 counts are lower -> the draws are not issued (report the counts and
+  any `GLES3:` warning in the log).
+
+**3. Lighting / darkness.** Compare the same spot with Vulkan. The world is
+`diffuse * lightmap`; if it is uniformly dark, check the log for
+`GLES3: input N (...) has no source array` — that line now only appears when
+the engine really has no array (the backend used to upload zeros for a missing
+lightmap UV, which samples one atlas texel over the whole surface). The
+fallback now uses `tess.texCoords[b]`, i.e. the surface's real lightmap UVs.
+
+**4. Performance.** The biggest per-frame waste this round removes: the 4 MB
+uniform-staging `memset` per frame, the redundant texture-unit binds, the
+1/16-size screenMap target (Vulkan parity; unreachable in retail SP anyway) and
+the Mali MSAA gate (MSAA is now whatever `r_ext_multisample` says). The
+attach-only harness in `tools/` can name where the remaining time goes without
+starting the game:
+
+```
+tools/pull_device_log.sh                 # right after the symptom: logcat + config
+tools/device_perf.sh cpu 30              # per-function CPU share (intermediates/*.so symbols)
+tools/device_perf.sh gpu 30              # GPU busy% / clock (Adreno KGSL or Mali devfreq)
+tools/device_perf.sh frames 20           # gfxinfo frame times + jank
+tools/device_perf.sh faults 30           # per-second minor faults / RSS (buffer storms)
+```
+
+`device_perf.sh` never starts the app; it attaches to the running pid.
 
 ## 3. Likely failure signatures
 

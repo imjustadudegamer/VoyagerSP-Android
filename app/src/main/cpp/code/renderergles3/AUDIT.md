@@ -560,3 +560,144 @@ UI/HUD/font textures stay full resolution.
   fails fatally if that also fails — i.e. the same reset-then-fatal shape as a
   missing module. A half-ported backend therefore degrades to Vulkan instead of
   crashing.
+
+## 5h. 1.3.10 — the GL clip-space convention, the 2D phase, and parity
+
+The 1.3.9 build was run on two very different devices (Pixel 8 / Mali-G715 and
+AYN Thor / Adreno 740): the in-game 2D and the lighting defects reproduce
+identically on both, so they are backend logic, not a driver. The Thor added
+one new symptom: **z-fighting**. This round is the audit of what the shared
+front end assumes that is *Vulkan's* convention rather than GL's.
+
+### 1. Clip-space z: the projection was Vulkan's, and GL only used half the depth buffer
+
+The module compiles `renderervk/tr_*.c` with **both** `USE_VULKAN` and
+`USE_GLES3_BACKEND` (src/CMakeLists.txt: `USE_VULKAN` is required for the
+client's `refexport_t`/`refimport_t` ABI). `R_SetupProjectionZ()`
+(tr_main.c) therefore took its Vulkan branch:
+
+```c
+dest->projectionMatrix[10] = zNear / depth;        // clip z -> [0,1]
+dest->projectionMatrix[14] = zFar * zNear / depth;
+```
+
+That is Vulkan's clip volume. GL clips to **[-1,1]** and then maps that to
+window depth [0,1], so the whole scene landed in window depth **[0.5, 1]**:
+half of the 24-bit depth buffer unused (one bit of precision gone, which is
+what the Thor's z-fighting showed) and the far plane silently unclipped (GL's
+far clip is z=+1, which the Vulkan matrix never reaches). `R_TransformClipToWindow()`
+(tr_main.c:290) already assumes GL's `(z+w)/2w`, and `R_MirrorViewBySurface()`
+tests `clip[2]` against ±`clip[3]` — both GL conventions, so the Vulkan matrix
+was also wrong for CPU-side clip tests.
+
+Fix: a `USE_GLES3_BACKEND` branch in `R_SetupProjectionZ()` for the main and
+the `portalView` (oblique near-plane) path, keeping the backend's **reversed
+depth** (clear 0, `GL_GEQUAL`) but expressing it inside GL's [-1,1]:
+`m[10] = (zFar+zNear)/depth`, `m[14] = 2*zFar*zNear/depth`; near -> NDC +1 ->
+window depth 1, far -> NDC -1 -> window depth 0. The oblique path derives the
+portal plane with the classic GL formula and negates the z row at the end. The
+Vulkan branch is byte-for-byte unchanged (`#if defined(USE_VULKAN) &&
+!defined(USE_GLES3_BACKEND)`), and the Linux build is unaffected.
+`glDepthRangef()` needs no change: the depth-range mapping now matches
+`vk.c`'s `get_viewport()` exactly (NORMAL 0..1, ZERO 1..1, ONE 0..0,
+WEAPON 0.6..1.0 reversed).
+
+### 2. The 2D phase is now a real transition, not an assumption
+
+`RB_SetGL2D()` draws nothing under `USE_VULKAN`; it only sets
+`backEnd.projection2D`, the mvp and a `depth_range` hint, and the 2D draws that
+follow rely on *whoever ran before* leaving a usable target and state. With a
+3D scene in front of them that is not guaranteed by construction. The backend
+now owns an explicit 2D phase (`GL3_Begin2DPhase()`, entered from
+`vk_bind_pipeline()` on the first pipeline drawn while
+`backEnd.projection2D` is set) which, before the pipeline's own state is
+applied:
+
+* resolves MSAA first and binds `gl3_main_fbo` — the single-sample attachment
+  the gamma composite reads — so 2D can never end up in the multisampled
+  buffer or in a screenMap target that the composite does not sample (the same
+  reason Vulkan has a dedicated single-sample post-bloom pass);
+* forces viewport/scissor to the full render target with depth range 0..1,
+  depth test/write off, stencil off, cull off, polygon offset off, colour mask
+  on, `GL_CW` front face;
+* is re-armed by `vk_begin_main_render_pass()` (so a screenMap switch re-opens
+  it) and reset every frame in `vk_begin_frame()`.
+
+`gl3_mvp` is now a function of the projection mode recorded at
+`vk_update_mvp()` time: if `backEnd.projection2D` changed since, the draw
+recomputes the matrix. A 2D quad drawn with the 3D matrix has `w = 0` and is
+clipped away entirely, which is exactly how a HUD can disappear while 2D-only
+frames (menus) are fine.
+
+### 3. Lightmap/texcoord fallbacks: real arrays, never zeros
+
+`R_ComputeTexCoords()` only publishes `tess.svars.texcoordPtr[b]` on the paths
+that generate coordinates, and `R_ComputeColors()` writes its staging array in
+place. When a bundle's array was not produced (bundle image missing, or the
+`TCGEN_BAD` early-out) the pointer is NULL or stale, and the backend used to
+upload **zeros** for that input — a lightmapped surface then samples one
+constant texel of the atlas over its whole area, i.e. flat and dark (the
+"`input 3 (in_tex_coord1) has no source array ... using zeros`" line). The
+fallback is now the surface's own `tess.texCoords[b]` (bundle 0/1, the raw
+diffuse/lightmap UVs the tessellation filled; bundle 2, which has no raw array
+in this engine, uses its staging array). The anomaly line is kept for the
+cases that really have no source.
+
+### 4. Parity items found by the same walk
+
+* `glConfig.textureEnvAddAvailable` was hard-coded `qfalse` in
+  `gl_gles3_platform.c`, while `renderervk/vk.c` sets it from
+  `r_ext_texture_env_add` (default 1). `tr_shader.c`'s `CollapseMultitexture()`
+  refuses the `GL_ADD` collapse when it is false, so every two-stage additive
+  detail/lightmap shader stayed two draw calls where Vulkan does one, and the
+  pipeline defs a map prewarms differed between renderers. It now follows the
+  same cvar.
+* The screenMap/mirror target was full resolution; Vulkan's is
+  `vidWidth/16 x vidHeight/16` (vk.c:4602) — 256x the fill. The target and the
+  pass viewport/scissor now use the same 1/16 size through
+  `vk.renderScaleX/Y`, exactly like `vk.c`'s `get_viewport_rect()`.
+  (EF1 retail has no `.shaderx` files, so `screenMap` shaders — and therefore
+  this pass — do not occur in SP; it is fixed for correctness and cost, not as
+  the cause of a symptom.)
+* The Mali/PowerVR MSAA gate was a **Vulkan** device-loss workaround
+  (QCOM/Mali swapchain+queue defect). It has no GLES equivalent and was
+  suppressing the user's `r_ext_multisample` on Mali; GLES 3.2 multisampled
+  renderbuffers are core and handled by both drivers. `GL3_ChooseSamples()`
+  now honours the cvar (capped by `GL_MAX_SAMPLES`) and falls back to 1 sample
+  with a printed line only if the framebuffer is actually incomplete.
+* The uniform staging area (4 MB) was `memset` to zero on every frame although
+  it is a write-only ring rewritten before use — removed.
+* Texture units are bound only for the samplers a permutation declares
+  (`gl3_program_t`'s texture1/texture2/fog locations), instead of unit 1/2/fog
+  on every draw.
+* `GL3_SetState` now also sets `glBlendEquation(GL_FUNC_ADD)`, the value
+  `create_pipeline()` bakes into every Vulkan pipeline.
+* `RB_RenderFlares()`' 2D ortho no longer clobbers the cached mvp (it is saved
+  and restored with its projection mode).
+
+### 5. Seam vs fork (why the shared front end stays)
+
+The alternative to the seam is copying `renderervk/tr_*.c` into
+`renderergles3/` like EF2 does. That was rejected again: the front end is the
+EF1-correct data path for this game (BSP46, MD3/MDR/IQM, the EF entity types,
+the shader grammar and its collapse rules); a fork would be ~25k lines that
+must be kept in step with every future EF1 fix, and the 1.3.7–1.3.9 rounds show
+the two renderers are diagnosed side by side. What was missing was not
+separation but an **audit of the semantic `#ifdef USE_VULKAN` sites**, which
+this round did file by file. The GL-hostile ones are: `tr_main.c`
+`R_SetupProjectionZ()` (both paths, fixed above) and the clip-space tests that
+depend on it (`R_TransformClipToWindow()`, `R_MirrorViewBySurface()` — correct
+again once the matrix is GL-convention); `tr_init.c`'s window/context seams
+(already `USE_GLES3_BACKEND`-guarded); `setArrayOnce`/`GL_State`-style blocks
+in `tr_shade.c`/`tr_backend.c` are the legacy fixed-function path and are not
+compiled here at all; every other site is data (formats, descriptors,
+lightmap upload, VBO plumbing) that the backend implements. No further
+GL-hostile *semantic* site was found in this walk.
+
+### 6. Still open / needs a device
+
+The in-game 2D disappearance is now impossible to explain by the target, the
+state reset or the mvp (all three are forced unconditionally), but it has not
+been *proven* which of them it was: no device was available while writing
+this. `gfxinfo`/`r_speeds` on the device (2D batch counts vs Vulkan) and the
+`GLES3:` lines are the discriminator; see LAUNCH-TEST.md §2a.

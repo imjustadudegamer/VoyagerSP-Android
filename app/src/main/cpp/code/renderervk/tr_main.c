@@ -623,7 +623,7 @@ static void R_SetupProjectionZ( viewParms_t *dest )
 
 	dest->projectionMatrix[2] = 0;
 	dest->projectionMatrix[6] = 0;
-#ifdef USE_VULKAN
+#if defined (USE_VULKAN) && !defined (USE_GLES3_BACKEND)
 #ifdef USE_REVERSED_DEPTH
 	dest->projectionMatrix[10] = zNear / depth;
 	dest->projectionMatrix[14] = zFar * zNear / depth;
@@ -631,6 +631,22 @@ static void R_SetupProjectionZ( viewParms_t *dest )
 	dest->projectionMatrix[10] = - zFar / depth;
 	dest->projectionMatrix[14] = - zFar * zNear / depth;
 #endif
+#elif defined (USE_GLES3_BACKEND)
+	// GLES3 clips z to NDC [-1,1] and maps it to window depth [0,1]; Vulkan clips
+	// to [0,1] directly. The renderer front end is compiled with USE_VULKAN on
+	// the GLES3 module too (the client's refimport/refexport ABI selects the
+	// Quake3e Cvar_CheckRange signature), so before this branch existed the
+	// Vulkan reversed-depth matrix leaked into GL: clip z came out in [0,1] and
+	// GL therefore used only window depth [0.5,1] - the entire scene squeezed
+	// into half the depth buffer (z-fighting on distant/overlapping geometry)
+	// and the far plane silently unclipped, since GL's far clip is z=+1.
+	//
+	// Keep the backend's reversed depth (clear 0, GL_GEQUAL, see
+	// renderergles3/gl3_backend.c) but express it in GL's clip volume:
+	// near -> +1 (window depth 1), far -> -1 (window depth 0). Same ordering as
+	// Vulkan's reversed depth, full 24-bit range, correct near/far clipping.
+	dest->projectionMatrix[10] = ( zFar + zNear ) / depth;
+	dest->projectionMatrix[14] = 2 * zFar * zNear / depth;
 #else
 	dest->projectionMatrix[10] = -( zFar + zNear ) / depth;
 	dest->projectionMatrix[14] = -2 * zFar * zNear / depth;
@@ -642,11 +658,17 @@ static void R_SetupProjectionZ( viewParms_t *dest )
 		float	plane2[4];
 		vec4_t q, c;
 
-#ifdef USE_VULKAN
+#if defined (USE_VULKAN) && !defined (USE_GLES3_BACKEND)
 #ifdef USE_REVERSED_DEPTH
 		dest->projectionMatrix[10] = - zFar / depth;
 		dest->projectionMatrix[14] = - zFar * zNear / depth;
 #endif
+#elif defined (USE_GLES3_BACKEND)
+		// The oblique near-plane derivation below is the classic GL one (it
+		// solves q[3] = (1 + m10) / m14 for a non-reversed [-1,1] projection),
+		// so start from the classic GL matrix and reverse the z row at the end.
+		dest->projectionMatrix[10] = -( zFar + zNear ) / depth;
+		dest->projectionMatrix[14] = -2 * zFar * zNear / depth;
 #endif
 		// transform portal plane into camera space
 		plane[0] = dest->portalPlane.normal[0];
@@ -664,7 +686,7 @@ static void R_SetupProjectionZ( viewParms_t *dest )
 		q[0] = (SGN(plane2[0]) + dest->projectionMatrix[8]) / dest->projectionMatrix[0];
 		q[1] = (SGN(plane2[1]) + dest->projectionMatrix[9]) / dest->projectionMatrix[5];
 		q[2] = -1.0f;
-#ifdef USE_VULKAN
+#if defined (USE_VULKAN) && !defined (USE_GLES3_BACKEND)
 		q[3] = - dest->projectionMatrix[10] / dest->projectionMatrix[14];
 #else
 		q[3] = (1.0f + dest->projectionMatrix[10]) / dest->projectionMatrix[14];
@@ -673,14 +695,22 @@ static void R_SetupProjectionZ( viewParms_t *dest )
 
 		dest->projectionMatrix[2]  = c[0];
 		dest->projectionMatrix[6]  = c[1];
-#ifdef USE_VULKAN
+#if defined (USE_VULKAN) && !defined (USE_GLES3_BACKEND)
 		dest->projectionMatrix[10] = c[2];
 #else
 		dest->projectionMatrix[10] = c[2] + 1.0f;
 #endif
 		dest->projectionMatrix[14] = c[3];
 
-#ifdef USE_REVERSED_DEPTH
+#if defined (USE_GLES3_BACKEND)
+		// Classic GL oblique matrix -> reversed depth in GL's [-1,1]: negating
+		// the whole z row maps the portal near plane to +1 and the far plane to
+		// -1, matching the main projection above.
+		dest->projectionMatrix[2] = -dest->projectionMatrix[2];
+		dest->projectionMatrix[6] = -dest->projectionMatrix[6];
+		dest->projectionMatrix[10] = -dest->projectionMatrix[10];
+		dest->projectionMatrix[14] = -dest->projectionMatrix[14];
+#elif defined (USE_REVERSED_DEPTH)
 		dest->projectionMatrix[2] = -dest->projectionMatrix[2];
 		dest->projectionMatrix[6] = -dest->projectionMatrix[6];
 		dest->projectionMatrix[10] = -(dest->projectionMatrix[10] + 1.0);
