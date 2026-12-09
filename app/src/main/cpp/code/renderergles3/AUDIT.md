@@ -701,3 +701,112 @@ state reset or the mvp (all three are forced unconditionally), but it has not
 been *proven* which of them it was: no device was available while writing
 this. `gfxinfo`/`r_speeds` on the device (2D batch counts vs Vulkan) and the
 `GLES3:` lines are the discriminator; see LAUNCH-TEST.md §2a.
+
+## 5i. 1.3.11 — black textures (mipmap completeness), MSAA policy, per-draw cost
+
+Run 10312 on the Pixel 8 (Mali-G715): MSAA came up at 4x (`samples=4`), and the
+user reported lag plus "a bunch of textures missing or rendering black in both
+3D and 2D", menus still fine.
+
+### 1. Black textures: the mip chain is complete for Vulkan, not for GL
+
+`generate_image_upload_data()` (renderervk/tr_image.c) builds the mip chain with
+
+```c
+while (scaled_width > 1 && scaled_height > 1) { ... miplevel++; }
+upload_data->mip_levels = miplevel + 1;
+```
+
+so the chain stops as soon as **either** dimension reaches 1. For a 256x32
+texture that is 5 levels (…, 16x2). Vulkan does not care: `vk_create_image`
+creates the image with exactly those `mipLevels` and the sampler clamps the LOD
+to level 4.
+
+GL does care. GLES 3.x texture completeness (§3.8.13) requires every level
+from 0 through floor(log2(max(w,h))) to be defined when a mipmap min filter is
+selected — 9 levels for that 256x32 texture. A short chain makes the texture
+**incomplete, and sampling an incomplete texture returns (0,0,0,1): black.**
+Every non-square mipmapped texture (world art, model skins, HUD/LCARS panels;
+menu art is registered with `RegisterShaderNoMip` and has one level, which is
+why menus looked right) renders black on this backend only.
+
+Fix (`gl3_backend.c`, `vk_upload_image_data`): after the uploaded levels, if the
+last one is not 1x1, `glGenerateMipmap()` fills the tail so the chain is
+complete. Load-time only; the levels that were uploaded are regenerated from the
+same base data, so the image is visually unchanged.
+
+Checked and **not** a cause (with the call chain, so this is proof, not a guess):
+
+* **Upload format / bytes-per-pixel.** `upload_vk_image()` hands
+  `vk_upload_image_data()` the buffer produced by `generate_image_upload_data()`,
+  which always allocates `2 * 4 * w * h` and emits `4` bytes per pixel for every
+  level (`buffer_size` is the sum of `w*h*4`). The `VK_FORMAT_*` in
+  `image->internalFormat` is only a *destination* format: `resample_image_data()`
+  converts the 4bpp RGBA input inside **vk.c's** upload. The GLES3 uploader
+  therefore reads exactly the same 4bpp RGBA chain, and ignoring
+  `internalFormat` is correct — there is no 2bpp buffer on this path (the
+  16-bit `r_texturebits` path never changes it; it only changes the Vulkan
+  image format).
+* **Cubemaps / compressed / array / 3D images.** `IMGFLAG_CUBEMAP` is declared in
+  tr_common.h but never set anywhere; `R_LoadCubeImages`/`GL_TEXTURE_CUBE_MAP`
+  do not exist in this renderer; `glConfig.textureCompression` is `TC_NONE`. The
+  skybox is six 2D images through the ordinary path.
+* **Lightmap sub-uploads.** `vk_upload_image_data(..., update=qtrue)` writes the
+  4bpp RGBA tile from `R_ProcessLightmap` at `x*LIGHTMAP_LEN` inside a
+  `IMGFLAG_NOSCALE` atlas whose `uploadWidth/Height` is the real allocation, and
+  the rect is validated before the call. The atlas is POT (132 -> 256/512/…)
+  with no mipmaps, so it is complete.
+* **Cinematic frames.** `RE_UploadCinematic` re-creates the scratch image when
+  the frame size changes (`vk_create_image(..., 1)` -> `upload(update=qfalse)`)
+  and otherwise sub-uploads level 0 (`update=qtrue`), both 4bpp RGBA.
+* **NoMip atlases.** `mipmaps <= 1` takes the `GL_LINEAR` branch;
+  `vk_update_descriptor_set()` is only ever called for `IMGFLAG_MIPMAP` images
+  (`GL_TextureMode`), and its own guard (`uploadWidth/Height > 1`) keeps
+  one-level textures off a mipmap filter.
+
+### 2. MSAA policy on tile-based GPUs
+
+Removing the Mali/PowerVR gate in 1.3.10 was correct on *correctness* grounds
+(that gate exists for a Vulkan swapchain/queue device-loss bug), but it left the
+port's `r_ext_multisample 4` in force on a tiler at 2400x1080, i.e. a full-scene
+4x render plus a full-resolution resolve every frame. The user sees it as lag,
+and Vulkan never ran MSAA on this device (its gate), so it was not a like-for-
+like comparison either.
+
+`GL3_ChooseSamples()` now caps a Mali/PowerVR renderer to 1 sample when the
+request is at or below the port default (4) and says so once, naming the cvar;
+8/16 still get through for anyone who really wants them. Adreno and everything
+else honour `r_ext_multisample` exactly as before. `samples == 1` already skips
+the MSAA target allocation (`GL3_CreateMSAA`) and the resolve blit
+(`GL3_ResolveMSAA`).
+
+### 3. Per-draw CPU cost
+
+* The index store is allocated once at init (`SHADER_MAX_INDEXES * 4`) and
+  updated with `glBufferSubData`; it used to be re-specified with `glBufferData`
+  on **every draw**, i.e. a driver-side allocation per draw call.
+* The vertex stream is packed in a CPU staging image and uploaded with **one**
+  `glBufferSubData` per draw instead of one per attribute (3..8 calls on the
+  multitexture/blend permutations). Bytes and offsets are identical.
+* The uniform buffer is bound to block binding point 0 once per frame instead of
+  on every draw.
+* Texture binds only cover the units a permutation declares (1.3.10), the 4 MB
+  staging memset is gone (1.3.10), the screenMap pass is 1/16 (1.3.10), and the
+  MSAA resolve is skipped entirely at 1 sample (above).
+
+Remaining per-frame work that Vulkan also does: one `glBufferSubData` of the
+tessellation + one of the index list + one 128-byte uniform write per draw,
+`glUseProgram`, per-unit `glActiveTexture`/`glBindTexture`, and the
+`GL3_UpdateViewport` `glViewport`/`glScissor`/`glDepthRangef` trio per draw
+(Vulkan sets these as dynamic state only when the depth range changes — a
+candidate for a small state cache if the profile shows it).
+
+### 4. Build-time seam guard
+
+`tools/check-renderer-seams.sh` enumerates every `#ifdef USE_VULKAN` in the
+shared front end (`renderervk/`, `renderercommon/`, excluding the Vulkan
+backend files) and compares it with `tools/renderer-seams.allowlist`, which is
+the audited set of 175 sites. A CMake custom target (`check_renderer_seams`,
+`ALL`) runs it on every build, so adding a convention-dependent branch without
+an audit fails the build. Entries are keyed by file, ordinal, directive and the
+first guarded line (not by line number) so ordinary edits do not churn it.
