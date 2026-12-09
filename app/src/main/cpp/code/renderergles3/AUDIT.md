@@ -921,3 +921,62 @@ what a 60 Hz panel shows; at 60 fps the CPU was still ~79% of a core, so the cap
 only removed the surplus frames. The default is now 60 (matching the panel and
 EF2). `com_maxfps` is archived, so an existing install keeps 120 until it is
 re-asserted on the device.
+
+## 5k. 1.3.15 — why Adreno missed the persistent arm, and the MSAA default
+
+Device results for 1.3.14 (Thor/Adreno 740, 1920x1080, debug): graphics fixed,
+CPU down from 79% to 31% of one core with the **fallback** arm, but the GPU was
+87% busy (KGSL 873452/1006186 at 550 MHz) and the log showed
+`geometry stores: 3 x 4096 KB, per-frame orphan + append-only sub-data` with no
+reason line.
+
+### 1. The extension probe, not the extension
+
+The arm was chosen by `strstr( glConfig.extensions_string, "GL_EXT_buffer_storage" )`.
+`glConfig.extensions_string` is filled from `glGetString( GL_EXTENSIONS )`,
+which in an OpenGL ES 3.x context is optional and **Adreno returns NULL for**,
+so the platform stored "" and every extension looked absent. (Mali happens to
+return the list, which is why the Pixel took the persistent arm.) The loader
+already ships the correct probe — `QGL_GLES3_HasExtension()` enumerates
+`GL_NUM_EXTENSIONS`/`glGetStringi`, the ES 3 way — and the backend now uses it.
+
+The arm line now always states the arm **and, when it is not the persistent one,
+the reason**, e.g.
+
+```
+GLES3: geometry stores: 3 x 4096 KB, per-frame orphan + append-only sub-data
+       (uniform align 32); reason: GL_EXT_buffer_storage not advertised
+GLES3: geometry stores: 3 x 4096 KB, persistent-mapped (GL_EXT_buffer_storage) (uniform align 32)
+```
+
+Reasons that can be printed: `r_tessMap 0`, `GL_EXT_buffer_storage not
+advertised`, `driver refused a persistent coherent mapping` (the map returned
+NULL and the store was recreated with `glBufferData`), or `store creation
+failed`. The persistent map no longer passes `GL_MAP_INVALIDATE_BUFFER_BIT`
+(there is nothing to invalidate on a fresh store, and it keeps the persistent
+path clear of the invalidate-coherence rules).
+
+### 2. MSAA is now opt-in on every mobile GPU
+
+`r_ext_multisample 4` comes from android_defaults.cfg and is a Vulkan-era
+default. 1.3.11 capped it on Mali/PowerVR only, so the Thor ran 4x at 1080p:
+a 4x colour+depth render plus, every frame, a resolve of 1920x1080x4 samples
+(~16.6 MB of colour plus ~33 MB of depth/stencil read, ~50 MB of traffic per
+frame, ~3 GB/s at 60 fps) — the measured 87% GPU busy.
+
+Policy now (any mobile GPU, since this module only builds for Android): a
+request at or below the port default (4) is treated as "no explicit request" and
+runs at 1 sample; `r_ext_multisample` above 4 is a deliberate opt-in and is
+honoured up to `GL_MAX_SAMPLES`. One log line states which happened:
+
+```
+GLES3: MSAA off on Adreno (TM) 740: r_ext_multisample 4 is the port default, not an explicit
+       request (... set r_ext_multisample above 4 to force it)
+GLES3: MSAA on, 8 samples (explicit r_ext_multisample 8)
+```
+
+With `samples == 1` the MSAA renderbuffers are not allocated
+(`GL3_CreateMSAA` returns) and `GL3_ResolveMSAA` does no blit, so both the 4x
+fill and the per-frame resolve disappear. Remaining GPU cost at 1080p: the world
+pass (textured, overdraw as authored), one full-screen gamma composite quad, no
+bloom (`r_bloom 0` default), no screenMap pass (retail SP has no `.shaderx`).

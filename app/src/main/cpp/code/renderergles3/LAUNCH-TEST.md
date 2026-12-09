@@ -192,6 +192,27 @@ which surface.
 on an existing install set it once (`/com_maxfps 60`) to get the same shape the
 new default gives.
 
+## 2d. 1.3.15 acceptance — stores arm + MSAA
+
+Expect exactly one of these two store lines, and on Adreno 740 it must now be
+the first:
+
+```
+GLES3: geometry stores: 3 x 4096 KB, persistent-mapped (GL_EXT_buffer_storage) (uniform align 32)
+GLES3: geometry stores: 3 x 4096 KB, per-frame orphan + append-only sub-data (uniform align 32); reason: <...>
+```
+
+and the MSAA line:
+
+```
+GLES3: MSAA off on <renderer>: r_ext_multisample 4 is the port default, not an explicit request (...)
+GLES3: MSAA on, N samples (explicit r_ext_multisample N)
+```
+
+`samples=1` in the config line, no `target msaa` log line, and KGSL busy should
+drop sharply (the 4x fill and the ~50 MB/frame resolve are gone). To see MSAA
+deliberately: `r_ext_multisample 8; vid_restart`.
+
 ## 3. Likely failure signatures
 
 | Log / symptom | Meaning | Where to look |
