@@ -155,6 +155,43 @@ build; a new `#ifdef USE_VULKAN` in the shared front end fails it until it is
 audited (`--update` after review). Do not `--update` a site without reading
 AUDIT.md §5h.5.
 
+## 2c. 1.3.14 acceptance — frame cost, textures, state
+
+**1. The geometry stores (the measured kernel cost).** The init log now states
+the arm this device takes:
+
+```
+GLES3: geometry stores: 3 x 4096 KB, persistent-mapped (GL_EXT_buffer_storage) (uniform align 256)
+GLES3: geometry stores: 3 x 4096 KB, per-frame orphan + append-only sub-data (uniform align 256)
+GLES3: geometry stores disabled (r_tessMap 0); one glBufferSubData per draw
+```
+
+On the Thor (Adreno 740) and the Pixel (Mali-G715) it should be the
+persistent-mapped arm. Re-run the identical simpleperf command and compare the
+kernel share: `__pi_dcache_clean_poc`, `__pi_clear_page`,
+`unmap_page_range`, `__flush_tlb_range`, `find_vma_from_tree`/`get_vma` and
+`memcpy_opt` should collapse, `librenderer_gles3` should stay small, and the
+GPU busy percentage should rise (it was 30%). If the kernel share is unchanged,
+check that the log says "persistent-mapped" and that the frame is not hitting
+the low-store warning (`GLES3: geometry store low ...`), which sends that draw
+to the per-draw path.
+
+A/B on device: `r_tessMap 0` (per-draw sub-data) vs `1` (default). Both arms are
+correct; only the cost differs.
+
+**2. Textures (tricorder/LCARS leak).** Play the tricorder overlay, then look at
+the HUD, the menus and in-world screens: every surface must show its own art
+again. The overlay's animated screen is a `videoMap` stage, which now binds the
+scratch image its upload produced, and every stage clears the texture slots it
+does not use before binding its own (so a stage without an image samples white,
+never the previous stage's texture). A surface still showing the last tricorder
+frame means a stage is binding nothing *and* the slot reset did not run — report
+which surface.
+
+**3. 60 fps cap.** `com_maxfps` now defaults to 60 (was 120). It is archived, so
+on an existing install set it once (`/com_maxfps 60`) to get the same shape the
+new default gives.
+
 ## 3. Likely failure signatures
 
 | Log / symptom | Meaning | Where to look |

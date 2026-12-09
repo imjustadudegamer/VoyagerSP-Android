@@ -810,3 +810,114 @@ the audited set of 175 sites. A CMake custom target (`check_renderer_seams`,
 `ALL`) runs it on every build, so adding a convention-dependent branch without
 an audit fails the build. Entries are keyed by file, ordinal, directive and the
 first guarded line (not by line number) so ordinary edits do not churn it.
+
+## 5j. 1.3.14 — the per-frame CPU cost (measured), and descriptor completeness
+
+The lead profiled 1.3.13 on the Thor (Adreno 740, rooted, **debug** build) with
+simpleperf app-mode, 8 s / 33312 samples, kernel symbols via kallsyms:
+
+```
+kernel 70.12%  libc 10.39%  libGLESv2_adreno 9.06%  librenderer_gles3 5.20%
+__pi_dcache_clean_poc 12.19%  __pi_clear_page 12.05%  memcpy_opt 8.91%
+find_vma_from_tree 2.25%  get_vma 2.11%  unmap_page_range 2.05%
+spin_lock/unlock ~3.6%  __flush_tlb_range 1.28%  do_handle_mm_fault 1.03%
+GPU 30% busy at 401 MHz, frame pacing 16.3 ms
+```
+
+That signature is allocate → map → zero → cache-clean → unmap per buffer send,
+in the draw thread, with the GPU idle. It is the pathology EF2 already
+measured and fixed (docs/RENDERER.md 181-201, renderergles3/tr_vbo.c): on this
+hardware a per-batch `glBufferData`/`glBufferSubData` is a size-independent
+~12 ms stall, and the cure is to allocate each store once and write through a
+persistent mapping.
+
+### 1. Geometry stores (gl3_backend.c, `gl3_store[]`)
+
+* Three stores rotate by frame. A frame **appends** its vertices, indices and
+  uniform blocks; nothing is ever re-specified inside a frame, so a draw's data
+  cannot be overwritten before the GPU reads it. The store is reused
+  `GL3_STORE_COUNT-1` frames later, and a `glFenceSync` placed in
+  `vk_end_frame()` (after every draw of that frame) is waited on
+  (`glClientWaitSync`, 2 ms cap) before reuse.
+* **Persistent arm** (`GL_EXT_buffer_storage` + `r_tessMap 1`):
+  `glBufferStorageEXT(..., MAP_WRITE|MAP_PERSISTENT|MAP_COHERENT)` then one
+  `glMapBufferRange` for the whole store at creation. A draw is a `memcpy`
+  into the mapping plus a `glBindBufferRange` for its uniform block — **no
+  driver call that allocates**.
+* **Fallback arm** (no extension, or `r_tessMap 0`, or a refused mapping): one
+  orphan per frame (`glBufferData(NULL)`) and append-only `glBufferSubData` at
+  the same advancing offsets — one allocation per *frame* instead of one per
+  draw.
+* Growth: a frame that does not fit records its need; every store is recreated
+  to that size at its next rotation (2 MB start, 8 MB cap). The draw that did
+  not fit takes the per-draw buffer for that frame only.
+* The store is bound as `GL_ARRAY_BUFFER` per draw and as the VAO's
+  `GL_ELEMENT_ARRAY_BUFFER`; **attribute pointers are re-specified on every
+  draw** with `base + slice offset`, so the VAO always captures the current
+  store (EF2 keeps one VAO per store; here the pointers are per draw instead,
+  which is equivalent and needs no per-store VAO).
+* 2D quads use the same path: `RB_AddQuadStamp2` → `RB_IterateStagesGeneric` →
+  `GL3_BindTessellation`/`vk_bind_index_ext`, so the HUD, menus, fonts and the
+  touch overlay are all in the arena.
+* `r_tessMap` (0/1, default 1) is the A/B switch; the init log states the arm
+  and the store size.
+
+### 2. Descriptor completeness — the tricorder/LCARS texture leak
+
+The GLES3 backend decodes Vulkan's per-role descriptor slots into texture units.
+Vulkan binds a whole descriptor set per draw and
+`vk_bind_descriptor_sets()` fills a slot the front end did not write with the
+white image; the GLES3 translation had no equivalent, so a stage that bound
+nothing sampled whatever the previous stage left in that slot. Two holes:
+
+* **`R_BindAnimatedImage()`'s videoMap branch only uploaded the frame**
+  (`CIN_RunCinematic`/`CIN_UploadCinematic`) and then returned without binding
+  anything. On the desktop GL renderer that was covered by
+  `RE_UploadCinematic()`'s own `GL_Bind()`, which this port compiles out under
+  `USE_VULKAN`. The animated in-game screens (tricorder, LCARS displays) are
+  videoMap materials, so they drew with the previous stage's texture and left
+  their own frame behind. Now the branch binds `bundle->image[0]`, the scratch
+  image the upload just wrote.
+* **The stage never reset the slots it does not use.** `RB_IterateStagesGeneric`
+  now clears `VK_DESC_TEXTURE0..2` at the start of every stage (guarded by
+  `USE_GLES3_BACKEND`, so the Vulkan backend is untouched), and
+  `GL3_BindTextureUnit()` already substitutes `tr.whiteImage` for an empty slot.
+  After the reset a draw can only see the textures that stage bound, or white —
+  the same contract as Vulkan's descriptor-set binding.
+
+### 3. State cache (EF2's `GLES3_ApplyStateBits` / window dedupe, ported)
+
+`GL3_UseProgram()`, and the viewport / scissor / depth-range writes in
+`GL3_UpdateViewport()`, are deduped against the last value. The world draws
+hundreds of surfaces per frame with the same viewport, scissor, depth range and
+often the same program; this removes those driver validation passes. The caches
+are reset in `vk_shutdown()` and kept truthful by `GL3_BeginTarget()` and
+`vk_present_frame()`, which write the viewport directly.
+
+### 4. What deliberately was NOT adopted from EF2
+
+Each was checked against EF1's pass model and rejected:
+
+* **Render thread** (`gles3_renderthread.c`): needs a second shared GL context
+  and VAO/FBO migration; `r_smp` stays forced off (documented since 1.3.0).
+* **`tr_hwtex` texture transcode/streaming**: EF2's assets are ASTC/ETC2; this
+  port ships RGBA and `TC_NONE`.
+* **Forked front end with a per-widget 2D "window command"** (`tr_draw.c`
+  `RB_2D_SetWindow`): EF1's 2D goes through `RB_StretchPic`, and the backend
+  already owns the 2D phase; copying EF2's command type would duplicate the
+  front end for no gain.
+* **`tr_imm_decompose` / immediate-mode decompose, `tr_sprite`, `tr_swipe`,
+  `tr_ghost`, firstlight**: EF2 feature layers with no EF1 equivalent.
+* **Per-program shader permutation table** (`tr_program_table.inc`): this port
+  already keys programs by `(shader_type, fog_stage)` and has a binary cache;
+  EF2's table exists because its permutation space is larger.
+* **`GL_EXT_buffer_storage` bits are from EF2, adopted**: PERSISTENT|COHERENT,
+  three rotating stores, fence-per-store, orphan fallback.
+
+### 5. Frame cap
+
+`android_defaults.cfg` shipped `com_maxfps 120` with `r_swapInterval 0`, twice
+what a 60 Hz panel shows; at 60 fps the CPU was still ~79% of a core, so the cap
+only removed the surplus frames. The default is now 60 (matching the panel and
+EF2). `com_maxfps` is archived, so an existing install keeps 120 until it is
+re-asserted on the device.

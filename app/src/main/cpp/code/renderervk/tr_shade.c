@@ -68,6 +68,15 @@ static void R_BindAnimatedImage( const textureBundle_t *bundle ) {
 	if ( bundle->isVideoMap ) {
 		ri.CIN_RunCinematic(bundle->videoMapHandle);
 		ri.CIN_UploadCinematic(bundle->videoMapHandle);
+		// The upload only writes the frame into tr.scratchImage[]; it does not
+		// publish it. On the desktop GL renderer RE_UploadCinematic() bound the
+		// scratch image itself (GL_Bind) and this early return relied on that;
+		// the Vulkan-era port compiles that bind out, so a videoMap stage used to
+		// draw with whatever texture the previous stage left in the slot -- the
+		// tricorder/LCARS animated screens sampled the previous surface and then
+		// leaked their own frame into every later stage that did not rebind.
+		// Bind the frame the upload just produced.
+		GL_Bind( bundle->image[0] );
 		return;
 	}
 
@@ -990,6 +999,19 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 
 #ifdef USE_VULKAN
 		tess_flags |= pStage->tessFlags;
+
+#ifdef USE_GLES3_BACKEND
+		// Descriptor-slot completeness. The Vulkan backend binds a whole
+		// descriptor set per draw, so a slot it did not write is filled with the
+		// white image by vk_bind_descriptor_sets(); the GLES3 backend decodes the
+		// same slots into texture units, and without this reset a stage that
+		// binds nothing would sample whatever the previous stage left there (the
+		// tricorder-animation leak: the overlay's frame stayed in slot 0 and
+		// every 2D/3D stage without its own image drew it). Clear all bundles
+		// this stage can sample before it binds its own.
+		for ( i = 0; i < NUM_TEXTURE_BUNDLES; i++ )
+			vk_reset_descriptor( VK_DESC_TEXTURE0 + i );
+#endif
 
 		for ( i = 0;  i < pStage->numTexBundles; i++ ) {
 			if ( pStage->bundle[i].image[0] != NULL ) {
