@@ -145,7 +145,12 @@ static qboolean			gl3_attr_anomaly_reported;
 // ---------------------------------------------------------------------------
 #define GL3_STORE_COUNT			3
 #define GL3_STORE_INIT_BYTES	( 4u * 1024u * 1024u )
-#define GL3_STORE_MAX_BYTES		( 8u * 1024u * 1024u )
+// Ceiling raised from 8 MiB: a frame's demand is monotonic (every store grows
+// to gl3_store_want), and a draw that does not fit still takes the per-draw
+// driver path -- the exact pathology round 4 removed. 16 MiB keeps the worst
+// case at 3 x 16 MiB = 48 MiB rather than EF2's 3 x 64 MiB, which is too much
+// for a phone next to the texture set.
+#define GL3_STORE_MAX_BYTES		( 16u * 1024u * 1024u )
 
 #ifndef GL_MAP_PERSISTENT_BIT_EXT
 #define GL_MAP_PERSISTENT_BIT_EXT 0x0040
@@ -170,12 +175,131 @@ static qboolean			gl3_store_persistent;	// GL_EXT_buffer_storage mapped
 static uint32_t			gl3_store_want;			// largest per-frame need seen (stores grow to it)
 static uint32_t			gl3_uniform_align = 256;	// GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
 static qboolean			gl3_store_overflow_reported;
+static uint32_t			gl3_store_fallbacks_total;	// draws that took the per-draw path (all frames)
 static const char		*gl3_store_arm_reason;	// why the persistent arm is not in use
 static cvar_t			*r_tessMap;
+
+// --- static world VBO (r_vbo 1; see the block comment at the bottom) --------
+// vk_vbo.c builds the whole static world at map load and draws it from this
+// buffer; the front end queues item indices per frame instead of tessellating.
+static GLuint			gl3_world_vbo;
+static uint32_t			gl3_world_vbo_size;
+static int				gl3_r_vbo_seen;		// r_vbo->modificationCount at renderer init
+static GLuint			gl3_soft_ibo;			// host-visible runs below MIN_IBO_RUN
+static uint32_t			gl3_soft_ibo_size;
+static byte				*gl3_soft_cpu;
+static uint32_t			gl3_soft_cpu_size;
+static uint32_t			gl3_soft_used;			// bytes appended this frame
+static uint32_t			gl3_soft_uploaded;		// bytes already in gl3_soft_ibo
+static qboolean			gl3_soft_dirty;
+static uint32_t			gl3_static_index_base;	// byte offset of the current vk_bind_index_buffer
+static GLenum			gl3_vbo_draw_mode = GL_TRIANGLES;
 
 // The buffer holding this draw's data and its offset inside it. Set by the
 // binders; read by vk_draw_geometry.
 static GLuint			gl3_draw_vbo, gl3_draw_ibo, gl3_draw_ubo;
+
+// ---------------------------------------------------------------------------
+// Per-draw dedupe (EF2 tr_backend.c GL_State/GL_Bind and tr_program.c's uniform
+// cache) and the optional frame counters.
+//
+// r_glDedupe (default 1) is the A/B switch: with 0 every call is issued exactly
+// as it was before this round, so a visual difference isolates the cache.
+// r_glStats (default 0) turns on the [GL3:frame]/[GL3:dedupe] rows; the counters
+// are only touched while a frame armed them (one predictable branch when off).
+// ---------------------------------------------------------------------------
+static cvar_t			*r_glDedupe;
+static cvar_t			*r_glStats;
+static qboolean			gl3_dedupe = qtrue;
+static qboolean			gl3_stats_on;
+static int				gl3_stat_last_ms;
+static int				gl3_stat_frames;
+
+// Program prewarm state (see vk_prewarm_pipelines): anything built after the
+// sweep is a late link and is counted, then named once.
+static qboolean			gl3_prewarm_done;
+static int				gl3_late_programs;
+
+typedef struct {
+	uint32_t	draws;
+	uint32_t	indexed;
+	uint32_t	verts;
+	uint32_t	indexes;
+	uint32_t	attr_ptrs;
+	uint32_t	sends;
+	uint64_t	send_bytes;
+	uint32_t	store_used_peak;
+	uint32_t	store_fallbacks;
+	uint32_t	state_issued, state_skipped;
+	uint32_t	tex_issued, tex_skipped;
+	uint32_t	unif_issued, unif_skipped;
+	uint32_t	prog_issued, prog_skipped;
+	uint32_t	ubo_skipped;
+} gl3_stats_t;
+static gl3_stats_t		gl3_stats;
+
+// The whole counter block is skipped when r_glStats is off.
+#define GL3_STAT( expr )	do { if ( gl3_stats_on ) { expr; } } while ( 0 )
+
+// Fixed-function state key (GL3_SetState): the composed def/state word, so a
+// draw that only repeats the previous one skips the whole block. Invalidated by
+// every path that writes GL state directly (target switch, 2D phase, bloom,
+// flare test, present, shutdown).
+static uint64_t			gl3_state_key;
+static qboolean			gl3_state_valid;
+static int				gl3_bound_pipeline = -1;
+
+// Texture-unit bind cache (GL3_BindTextureUnit): unit -> texture name. The
+// driver keeps one texture binding per unit, so repeating the same bind is a
+// redundant validation pass.
+#define GL3_TEX_UNITS	4
+static GLuint			gl3_tex_unit[GL3_TEX_UNITS];
+static qboolean			gl3_tex_unit_valid[GL3_TEX_UNITS];
+
+// EF2's uniform value cache (tr_program.c GLES3_UniformCached): a direct-mapped
+// (program * 31 + location) & 2047 table storing the last value written for the
+// slot. A hit is exact; a collision only costs the call it was going to make
+// anyway. This caches values, never the UBO contents: the block is per-draw.
+#define GL3_UNIF_CACHE_BITS	11
+#define GL3_UNIF_CACHE_SIZE	( 1 << GL3_UNIF_CACHE_BITS )
+#define GL3_UNIF_CACHE_VALS	16
+typedef struct {
+	GLuint		program;
+	GLint		location;
+	short		count;
+	short		used;
+	float		val[GL3_UNIF_CACHE_VALS];
+} gl3_unif_cache_t;
+static gl3_unif_cache_t	gl3_unif_cache[GL3_UNIF_CACHE_SIZE];
+
+// The uniform block last bound for a draw: an identical block in the same frame
+// need not be appended and rebound (P17, the 2D HUD/menu case). Same-frame only:
+// a rotating store may be re-used after GL3_STORE_COUNT frames.
+static uint32_t			gl3_ubo_last_offset;
+static GLuint			gl3_ubo_last_buffer;
+static int				gl3_ubo_last_frame = -1;
+static vkUniform_t		gl3_ubo_last_value;
+static int				gl3_frame_serial;	// monotonic rendered-frame id (store reuse guard)
+
+static void GL3_InvalidateState( void )
+{
+	gl3_state_valid = qfalse;
+}
+
+static void GL3_InvalidateTextures( void )
+{
+	int i;
+
+	for ( i = 0; i < GL3_TEX_UNITS; i++ )
+		gl3_tex_unit_valid[i] = qfalse;
+}
+
+static void GL3_InvalidateUniforms( void )
+{
+	Com_Memset( gl3_unif_cache, 0, sizeof( gl3_unif_cache ) );
+	gl3_bound_pipeline = -1;
+	gl3_ubo_last_frame = -1;
+}
 
 // Fixed-function state that is re-derived per draw but rarely changes between
 // consecutive draws of the same pass (world surfaces share the viewport, the
@@ -1236,6 +1360,13 @@ static gl3_program_t *GL3_GetProgram( const Vk_Pipeline_Def *def )
 	prog->fog_stage = fog_stage;
 	prog->program = program;
 
+	if ( gl3_prewarm_done ) {
+		gl3_late_programs++;
+		if ( gl3_late_programs == 1 )
+			ri.Printf( PRINT_WARNING, "GLES3: program built after the prewarm sweep: "
+				"shader type %i fog stage %i (late link)\n", def->shader_type, fog_stage );
+	}
+
 	prog->loc_mvp = qglGetUniformLocation( program, "mvp" );
 	prog->loc_texture0 = qglGetUniformLocation( program, "texture0" );
 	prog->loc_texture1 = qglGetUniformLocation( program, "texture1" );
@@ -1351,9 +1482,151 @@ static GLenum GL3_BlendFactor( unsigned int bits )
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Uniform value cache (EF2 tr_program.c GLES3_UniformCached, ported)
+//
+// A value set on a program it is already the current program of costs a driver
+// validation pass and changes nothing. The cache stores the value, so a hit is
+// exact; when the write would be invalid (program not current) it is dropped,
+// which is also what the raw qglUniform* call would have done (silently).
+// ---------------------------------------------------------------------------
+typedef enum {
+	GL3_UNIF_ISSUE = 0,		// value differs: issue it and remember
+	GL3_UNIF_SKIP,			// already there
+	GL3_UNIF_UNBOUND		// program not current: the call would be invalid
+} gl3_unif_verdict_t;
+
+static gl3_unif_verdict_t GL3_UniformCached( GLuint program, GLint location, const void *v, int n )
+{
+	gl3_unif_cache_t *e;
+	unsigned slot;
+
+	slot = ( program * 31u + (unsigned)location ) & ( GL3_UNIF_CACHE_SIZE - 1 );
+	e = &gl3_unif_cache[slot];
+
+	if ( gl3_program_bound != program ) {
+		e->used = 0;
+		return GL3_UNIF_UNBOUND;
+	}
+
+	if ( n > GL3_UNIF_CACHE_VALS ) {
+		e->used = 0;
+		return GL3_UNIF_ISSUE;
+	}
+	if ( e->used && e->program == program && e->location == location &&
+	     e->count == (short)n && memcmp( e->val, v, (size_t)n * sizeof( float ) ) == 0 ) {
+		return GL3_UNIF_SKIP;
+	}
+
+	e->used = 1;
+	e->program = program;
+	e->location = location;
+	e->count = (short)n;
+	memcpy( e->val, v, (size_t)n * sizeof( float ) );
+	return GL3_UNIF_ISSUE;
+}
+
+static void GL3_Uniform1i( GLuint program, GLint location, int v )
+{
+	if ( location < 0 )
+		return;
+	if ( gl3_dedupe ) {
+		switch ( GL3_UniformCached( program, location, &v, 1 ) ) {
+		case GL3_UNIF_SKIP:
+			GL3_STAT( gl3_stats.unif_skipped++ );
+			return;
+		case GL3_UNIF_UNBOUND:
+			return;
+		default:
+			break;
+		}
+	} else if ( gl3_program_bound != program ) {
+		return;
+	}
+	qglUniform1i( location, v );
+	GL3_STAT( gl3_stats.unif_issued++ );
+}
+
+static void GL3_Uniform1f( GLuint program, GLint location, float v )
+{
+	if ( location < 0 )
+		return;
+	if ( gl3_dedupe ) {
+		switch ( GL3_UniformCached( program, location, &v, 1 ) ) {
+		case GL3_UNIF_SKIP:
+			GL3_STAT( gl3_stats.unif_skipped++ );
+			return;
+		case GL3_UNIF_UNBOUND:
+			return;
+		default:
+			break;
+		}
+	} else if ( gl3_program_bound != program ) {
+		return;
+	}
+	qglUniform1f( location, v );
+	GL3_STAT( gl3_stats.unif_issued++ );
+}
+
+static void GL3_UniformMatrix4fv( GLuint program, GLint location, const float *m )
+{
+	if ( location < 0 )
+		return;
+	if ( gl3_dedupe ) {
+		switch ( GL3_UniformCached( program, location, m, 16 ) ) {
+		case GL3_UNIF_SKIP:
+			GL3_STAT( gl3_stats.unif_skipped++ );
+			return;
+		case GL3_UNIF_UNBOUND:
+			return;
+		default:
+			break;
+		}
+	} else if ( gl3_program_bound != program ) {
+		return;
+	}
+	qglUniformMatrix4fv( location, 1, GL_FALSE, m );
+	GL3_STAT( gl3_stats.unif_issued++ );
+}
+
+// The exact set of inputs GL3_SetState consumes. Hashing them (rather than the
+// def pointer) keeps the key correct when two defs are byte-equal but live at
+// different pipeline indices, and picks up the two runtime cvars the polygon
+// offset arm reads.
+static uint64_t GL3_StateKey( const Vk_Pipeline_Def *def, unsigned int state_bits )
+{
+	uint64_t k = 1469598103934665603ULL;
+
+#define GL3_KEY_MIX( v )	do { k = ( k ^ (uint64_t)( v ) ) * 1099511628211ULL; } while ( 0 )
+
+	GL3_KEY_MIX( state_bits );
+	GL3_KEY_MIX( def->shader_type );
+	GL3_KEY_MIX( def->face_culling );
+	GL3_KEY_MIX( def->mirror );
+	GL3_KEY_MIX( def->polygon_offset );
+	GL3_KEY_MIX( def->depth_clear );
+	GL3_KEY_MIX( def->shadow_phase );
+	GL3_KEY_MIX( def->line_width );
+
+	if ( def->polygon_offset ) {
+		float f = r_offsetFactor ? r_offsetFactor->value : 0.0f;
+		uint32_t bits;
+
+		memcpy( &bits, &f, sizeof( bits ) );
+		GL3_KEY_MIX( bits );
+		f = r_offsetUnits ? r_offsetUnits->value : 0.0f;
+		memcpy( &bits, &f, sizeof( bits ) );
+		GL3_KEY_MIX( bits );
+	}
+#undef GL3_KEY_MIX
+
+	return k;
+}
+
 static void GL3_SetState( const Vk_Pipeline_Def *def )
 {
 	unsigned int state_bits = def->state_bits;
+	uint64_t key;
 
 	// renderervk/vk.c create_pipeline forces GLS_DEPTHMASK_TRUE for the
 	// depth-fragment pass: that stage writes gl_FragDepth and exists precisely
@@ -1361,6 +1634,15 @@ static void GL3_SetState( const Vk_Pipeline_Def *def )
 	// The stage's own state bits do not carry the mask.
 	if ( def->shader_type == TYPE_SIGNLE_TEXTURE_DF )
 		state_bits |= GLS_DEPTHMASK_TRUE;
+
+	key = GL3_StateKey( def, state_bits );
+	if ( gl3_dedupe && gl3_state_valid && key == gl3_state_key ) {
+		GL3_STAT( gl3_stats.state_skipped++ );
+		return;
+	}
+	gl3_state_key = key;
+	gl3_state_valid = qtrue;
+	GL3_STAT( gl3_stats.state_issued++ );
 
 	if ( state_bits & GLS_DEPTHTEST_DISABLE )
 		qglDisable( GL_DEPTH_TEST );
@@ -1802,6 +2084,7 @@ static qboolean GL3_EnsureBloom( void )
 	}
 
 	qglGenFramebuffers( 1, &gl3_bloom_fbo );
+	GL3_InvalidateTextures();	// creation bound bloom textures on the active unit
 
 	if ( !gl3_prog_extract ) {
 		gl3_prog_extract = GL3_LinkProgram( "gamma.vert", "bloom.frag", NULL );
@@ -1875,6 +2158,8 @@ static void GL3_ResolveMSAA( void )
 			GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST );
 	}
 	qglBindFramebuffer( GL_FRAMEBUFFER, gl3_main_fbo );
+	// The resolve changed the draw target behind the state cache's back.
+	GL3_InvalidateState();
 }
 
 static void GL3_RunBloom( void )
@@ -1922,6 +2207,10 @@ static void GL3_RunBloom( void )
 	GL3_DrawFullscreenQuad();
 	qglDisable( GL_BLEND );
 	GL3_UseProgram( 0 );
+	// The chain wrote blend state and texture units directly; the next draw
+	// must not trust either cache.
+	GL3_InvalidateState();
+	GL3_InvalidateTextures();
 }
 
 static void GL3_DestroyBloom( void )
@@ -2064,6 +2353,9 @@ static void GL3_StoreCreate( gl3_store_t *s, uint32_t bytes )
 	qglGetBufferParameteriv( GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &got );
 	s->size = got > 0 ? (uint32_t)got : bytes;
 	s->used = 0;
+	// A new size is a new shape: let the low-store warning fire again if the
+	// frame still overruns it, instead of one line per session.
+	gl3_store_overflow_reported = qfalse;
 }
 
 // Open the store for this frame: rotate, wait on the fence from the frame that
@@ -2079,18 +2371,31 @@ static void GL3_StoreBeginFrame( void )
 	gl3_store_cur = ( gl3_store_cur + 1 ) % GL3_STORE_COUNT;
 	s = &gl3_store[gl3_store_cur];
 
-	if ( !s->buffer || ( s->size < gl3_store_want && s->size < GL3_STORE_MAX_BYTES ) ) {
+	// Grow every store that is behind the measured peak at the same time. A
+	// frame that overran raises gl3_store_want; resizing only the rotating one
+	// would leave the other two overflowing for the next two frames and print
+	// the low-store row twice more. GL defers deletion while the GPU may still
+	// read a released buffer, so doing all three here is safe.
+	{
 		uint32_t want = gl3_store_want;
+		int si;
 
 		if ( want < GL3_STORE_INIT_BYTES )
 			want = GL3_STORE_INIT_BYTES;
 		if ( want > GL3_STORE_MAX_BYTES )
 			want = GL3_STORE_MAX_BYTES;
-		GL3_StoreRelease( s );
-		GL3_StoreCreate( s, want );
-		if ( !s->buffer ) {
-			gl3_store_enabled = qfalse;
-			return;
+
+		for ( si = 0; si < GL3_STORE_COUNT; si++ ) {
+			gl3_store_t *g = &gl3_store[si];
+
+			if ( !g->buffer || ( g->size < want && g->size < GL3_STORE_MAX_BYTES ) ) {
+				GL3_StoreRelease( g );
+				GL3_StoreCreate( g, want );
+				if ( !g->buffer ) {
+					gl3_store_enabled = qfalse;
+					return;
+				}
+			}
 		}
 	}
 
@@ -2147,19 +2452,34 @@ static qboolean GL3_StoreReserve( uint32_t align, uint32_t bytes, uint32_t *offs
 
 	off = (uint32_t)PAD( gl3_store_frame->used, align );
 	if ( off + bytes > gl3_store_frame->size ) {
-		if ( off + bytes > gl3_store_want )
-			gl3_store_want = off + bytes;	// monotonic: every store grows to it
+		// Grow to twice the measured peak, in 1 MiB steps (EF2's policy), so a
+		// frame that just overran does not overrun again next frame.
+		uint32_t need = off + bytes;
+		uint32_t want = need > ( GL3_STORE_MAX_BYTES / 2 ) ? GL3_STORE_MAX_BYTES : need * 2;
+
+		want = ( want + ( 1u << 20 ) - 1 ) & ~( ( 1u << 20 ) - 1 );
+		if ( want > GL3_STORE_MAX_BYTES )
+			want = GL3_STORE_MAX_BYTES;
+		if ( want > gl3_store_want )
+			gl3_store_want = want;	// monotonic: every store grows to it
+		if ( gl3_stats_on )
+			gl3_stats.store_fallbacks++;
+		gl3_store_fallbacks_total++;
 		if ( !gl3_store_overflow_reported ) {
 			gl3_store_overflow_reported = qtrue;
 			ri.Printf( PRINT_WARNING,
-				"GLES3: geometry store low (%u + %u > %u): that draw takes the per-draw "
-				"path and the store grows next frame\n",
-				off, bytes, gl3_store_frame->size );
+				"GLES3: geometry store low: frame used %u of %u, draw needs %u more "
+				"(fallback #%u); that draw takes the per-draw path, store grows to %u "
+				"next frame\n",
+				gl3_store_frame->used, gl3_store_frame->size, bytes,
+				gl3_store_fallbacks_total, gl3_store_want );
 		}
 		return qfalse;
 	}
 
 	gl3_store_frame->used = off + bytes;
+	if ( gl3_stats_on && gl3_store_frame->used > gl3_stats.store_used_peak )
+		gl3_stats.store_used_peak = gl3_store_frame->used;
 	*offset = off;
 	return qtrue;
 }
@@ -2175,6 +2495,10 @@ static void GL3_StoreWrite( uint32_t offset, const void *src, uint32_t bytes )
 
 	GL3_BindArrayBuffer( gl3_store_frame ? gl3_store_frame->buffer : 0 );
 	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)bytes, src );
+	if ( gl3_stats_on ) {
+		gl3_stats.sends++;
+		gl3_stats.send_bytes += bytes;
+	}
 }
 
 void vk_initialize( void )
@@ -2326,6 +2650,25 @@ void vk_initialize( void )
 		ri.Cvar_SetDescription( r_tessMap, "Upload tessellation through persistent-mapped rotating buffers "
 			"(1) or with one glBufferSubData per draw (0). 1 avoids a per-draw driver allocation." );
 
+		// Dedupe A/B and the optional frame instrumentation. Dedupe ships on;
+		// the counters ship off (a counter row in a normal build is a probe).
+		r_glDedupe = ri.Cvar_Get( "r_glDedupe", "1", CVAR_ARCHIVE_ND );
+		ri.Cvar_SetDescription( r_glDedupe, "GLES3: key per-draw state and skip redundant state, texture, "
+			"uniform and pipeline-constant binds (1), or issue every call (0). A/B switch." );
+		// Not archived: a counter session must never become the shipped state.
+		r_glStats = ri.Cvar_Get( "r_glStats", "0", 0 );
+		ri.Cvar_SetDescription( r_glStats, "GLES3: print the [GL3:frame] and [GL3:dedupe] rows once per "
+			"second (1) or never (0, default; zero-cost when off)." );
+		gl3_dedupe = r_glDedupe->integer ? qtrue : qfalse;
+		gl3_stats_on = qfalse;
+		gl3_stat_last_ms = 0;
+		Com_Memset( &gl3_stats, 0, sizeof( gl3_stats ) );
+		gl3_prewarm_done = qfalse;
+		gl3_late_programs = 0;
+		GL3_InvalidateUniforms();
+		GL3_InvalidateTextures();
+		GL3_InvalidateState();
+
 		qglGetIntegerv( GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align );
 		if ( align > 0 )
 			gl3_uniform_align = (uint32_t)align;
@@ -2348,6 +2691,8 @@ void vk_initialize( void )
 			gl3_store_persistent = qtrue;
 		}
 		gl3_store_enabled = r_tessMap->integer ? qtrue : qfalse;
+		gl3_store_fallbacks_total = 0;
+		gl3_store_overflow_reported = qfalse;
 		gl3_store_cur = -1;
 		gl3_store_want = GL3_STORE_INIT_BYTES;
 		if ( gl3_store_enabled ) {
@@ -2434,6 +2779,11 @@ void vk_shutdown( refShutdownCode_t code )
 	gl3_vp_cache[0] = gl3_vp_cache[1] = gl3_vp_cache[2] = gl3_vp_cache[3] = -1;
 	gl3_sc_cache[0] = gl3_sc_cache[1] = gl3_sc_cache[2] = gl3_sc_cache[3] = -1;
 	gl3_dr_cache[0] = gl3_dr_cache[1] = -1.0f;
+	gl3_draw_index_offset = 0;
+	GL3_InvalidateState();
+	GL3_InvalidateTextures();
+	GL3_InvalidateUniforms();
+	gl3_ubo_last_buffer = 0;
 
 	GL3_DestroyTarget( &gl3_main_fbo, &gl3_main_color, &gl3_main_depth );
 	GL3_DestroyTarget( &gl3_screenmap_fbo, &gl3_screenmap_color, &gl3_screenmap_depth );
@@ -2487,6 +2837,15 @@ void vk_shutdown( refShutdownCode_t code )
 		gl3_store_enabled = qfalse;
 		gl3_bound_vbo = gl3_bound_ibo = 0;
 	}
+	if ( gl3_world_vbo ) { qglDeleteBuffers( 1, &gl3_world_vbo ); gl3_world_vbo = 0; }
+	gl3_world_vbo_size = 0;
+	vk.vbo.vertex_buffer = (VkBuffer)0;
+	if ( gl3_soft_ibo ) { qglDeleteBuffers( 1, &gl3_soft_ibo ); gl3_soft_ibo = 0; }
+	gl3_soft_ibo_size = 0;
+	if ( gl3_soft_cpu ) { ri.Free( gl3_soft_cpu ); gl3_soft_cpu = NULL; }
+	gl3_soft_cpu_size = 0;
+	gl3_soft_used = gl3_soft_uploaded = 0;
+	gl3_soft_dirty = qfalse;
 	gl3_vbo_size = 0;
 	gl3_ibo_size = 0;
 	gl3_attr_anomaly_reported = qfalse;
@@ -2601,6 +2960,8 @@ void vk_create_image( image_t *image, int width, int height, int mip_levels )
 	vk.reg_img_bytes += (uint32_t)width * (uint32_t)height * 4u;
 
 	qglBindTexture( GL_TEXTURE_2D, 0 );
+	// This path binds on the active unit without going through the unit cache.
+	GL3_InvalidateTextures();
 	gl3_texture_count++;
 }
 
@@ -2616,6 +2977,9 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height,
 		return;
 
 	qglBindTexture( GL_TEXTURE_2D, tex );
+	// A sub-upload (cinematic frame, lightmap tile) can land between draws and
+	// changes whatever unit was active.
+	GL3_InvalidateTextures();
 
 	if ( update ) {
 		// Lightmap sub-uploads and cinematic frames write into an existing
@@ -2735,6 +3099,9 @@ void vk_destroy_image_resources( VkImage *image, VkImageView *imageView )
 		*image = 0;
 		if ( gl3_texture_count > 0 )
 			gl3_texture_count--;
+		// Deleting a bound texture resets its unit's binding to 0, and GL can
+		// recycle the name: the unit cache must not keep claiming it is bound.
+		GL3_InvalidateTextures();
 	}
 	if ( imageView )
 		*imageView = 0;
@@ -2777,6 +3144,37 @@ void vk_get_pipeline_def( uint32_t pipeline, Vk_Pipeline_Def *def )
 		Com_Memcpy( def, &vk.pipelines[pipeline].def, sizeof( *def ) );
 }
 
+// Programs that are not pipeline defs: the bloom chain (created by
+// GL3_EnsureBloom on first use) and the flare visibility program (created by
+// GL3_TestFlare on the first flare). Both used to link inside a fight; build
+// them behind the loading screen with the pipeline sweep. Anything that still
+// builds after the sweep is counted (gl3_late_programs, declared with the
+// counters) and named once, so a device run proves the prewarm is complete.
+static void GL3_EnsureFlareProgram( void )
+{
+	GLint loc;
+	GLuint prev;
+
+	if ( gl3_flare_prog )
+		return;
+
+	gl3_flare_prog = GL3_LinkProgram( "color.vert", "color.frag", NULL );
+	if ( !gl3_flare_prog )
+		return;
+
+	gl3_flare_mvp_loc = qglGetUniformLocation( gl3_flare_prog, "mvp" );
+	loc = qglGetUniformLocation( gl3_flare_prog, "color_mode" );
+
+	// glUniform* needs the program current. The old code set this default with
+	// whatever program the last draw left bound, which is GL_INVALID_OPERATION
+	// and left color_mode at 0 anyway only by luck.
+	prev = gl3_program_bound;
+	GL3_UseProgram( gl3_flare_prog );
+	if ( loc >= 0 )
+		qglUniform1i( loc, 0 );
+	GL3_UseProgram( prev );
+}
+
 void vk_prewarm_pipelines( void )
 {
 	uint32_t i;
@@ -2787,12 +3185,20 @@ void vk_prewarm_pipelines( void )
 	// screen. This backend's equivalent is compiling every program permutation
 	// the registered shaders reference, so a map load never compiles on the
 	// critical path, then persisting them for the next run.
+	// The two non-pipeline programs, so neither links mid-game.
+	if ( r_bloom->integer )
+		GL3_EnsureBloom();
+	GL3_EnsureFlareProgram();
+
 	for ( i = 0; i < vk.pipelines_count; i++ )
 		GL3_GetProgram( &vk.pipelines[i].def );
 
-	if ( gl3_program_count != before ) {
-		ri.Printf( PRINT_ALL, "GLES3: prewarmed %d programs (%d total) in %i msec\n",
-			gl3_program_count - before, gl3_program_count, ri.Milliseconds() - t0 );
+	gl3_prewarm_done = qtrue;
+	before = gl3_program_count - before;
+	if ( before ) {
+		ri.Printf( PRINT_ALL, "GLES3: prewarmed %d programs (%d total) in %i msec%s\n",
+			before, gl3_program_count, ri.Milliseconds() - t0,
+			gl3_late_programs ? " (late programs seen)" : "" );
 	}
 	GL3_CacheSave();
 }
@@ -2823,6 +3229,23 @@ void vk_create_pipelines( void )
 	};
 	qboolean polygon_offset[2] = { qfalse, qtrue };
 	int i, j, k;
+
+	// r_vbo is shared with Vulkan, whose sessions archive their default 1 into
+	// the same config. Capture the value's modification count once per process
+	// (r_vboSeen is an engine cvar, so it survives the module reload a
+	// vid_restart does) after R_Register has read the config. A later console
+	// `/r_vbo 1` bumps the count and is honoured; the inherited value is not.
+	// This function runs in R_Init after R_Register, so the config is in.
+	if ( r_vbo ) {
+		int seen = ri.Cvar_VariableIntegerValue( "r_vboSeen" );
+
+		if ( seen > 0 ) {
+			gl3_r_vbo_seen = seen;
+		} else {
+			gl3_r_vbo_seen = r_vbo->modificationCount > 0 ? r_vbo->modificationCount : 1;
+			ri.Cvar_SetValue( "r_vboSeen", (float)gl3_r_vbo_seen );
+		}
+	}
 
 	Com_Memset( &def, 0, sizeof( def ) );
 	def.shader_type = TYPE_SIGNLE_TEXTURE;
@@ -3025,6 +3448,7 @@ void vk_clear_color( const vec4_t color )
 	qglDisable( GL_SCISSOR_TEST );
 	qglClearColor( color[0], color[1], color[2], color[3] );
 	qglClear( GL_COLOR_BUFFER_BIT );
+	GL3_InvalidateState();	// scissor/depth-mask writes bypass the key
 }
 
 void vk_clear_depth( qboolean clear_stencil )
@@ -3044,6 +3468,7 @@ void vk_clear_depth( qboolean clear_stencil )
 		qglClear( GL_DEPTH_BUFFER_BIT );
 	}
 	qglDepthMask( GL_FALSE );
+	GL3_InvalidateState();	// depth-mask writes bypass the key
 }
 
 // Same command-list peek as the Vulkan backend: the front end flags the first
@@ -3123,6 +3548,10 @@ static void GL3_BeginTarget( GLuint fbo, qboolean clear )
 		qglClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT );
 		qglDepthMask( GL_FALSE );
 	}
+
+	// A new target writes depth mask/stencil mask and redefines what the next
+	// pipeline's state must be applied against.
+	GL3_InvalidateState();
 }
 
 void vk_begin_main_render_pass( void )
@@ -3199,6 +3628,12 @@ static void GL3_Begin2DPhase( void )
 	qglDisable( GL_BLEND );
 	qglColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
 	qglFrontFace( GL_CW );
+
+	// The transition wrote every piece of fixed-function state and the target
+	// directly; nothing the 3D pass cached may be reused by the 2D pipeline.
+	GL3_InvalidateState();
+	GL3_InvalidateTextures();
+	GL3_InvalidateUniforms();
 }
 
 void vk_begin_frame( void )
@@ -3210,6 +3645,21 @@ void vk_begin_frame( void )
 		return;
 
 	gl3_frame_active = qtrue;
+	gl3_frame_serial++;
+
+	// Sample the dedupe/stats cvars once per frame. A 0<->1 toggle also resets
+	// the value caches: entries written while dedupe was on cannot be trusted
+	// to describe the driver after a window of raw calls.
+	{
+		qboolean on = ( r_glDedupe && r_glDedupe->integer ) ? qtrue : qfalse;
+
+		if ( on != gl3_dedupe ) {
+			gl3_dedupe = on;
+			GL3_InvalidateState();
+			GL3_InvalidateUniforms();
+		}
+		gl3_stats_on = ( r_glStats && r_glStats->integer ) ? qtrue : qfalse;
+	}
 	vk.renderPassIndex = RENDER_PASS_MAIN;
 
 	gl3_cmd.vertex_buffer_offset = 0;
@@ -3226,6 +3676,11 @@ void vk_begin_frame( void )
 	gl3_clear_color[3] = 1.0f;
 
 	Com_Memcpy( gl3_mvp, gl3_mvp_default, sizeof( gl3_mvp ) );
+
+	// The static-VBO host-visible index run is rebuilt each frame.
+	gl3_soft_used = 0;
+	gl3_soft_uploaded = 0;
+	gl3_soft_dirty = qfalse;
 
 	gl3_screenmap_pending = GL3_FindScreenmapDrawsurfs();
 	gl3_bloom_done = qfalse;
@@ -3264,6 +3719,50 @@ void vk_begin_frame( void )
 	}
 }
 
+// ---------------------------------------------------------------------------
+// [GL3:frame] / [GL3:dedupe]: the once-per-second instrumentation row.
+//
+// Off by default (r_glStats 0). When off, the only cost is the per-frame cvar
+// sample in vk_begin_frame() and one predictable test per counter. The row is
+// the A/B proof for the caches below: draws/sends/bytes say what the frame
+// handed the driver, and issued/skipped say how much the caches elided.
+// ---------------------------------------------------------------------------
+static void GL3_PrintFrameStats( void )
+{
+	int now;
+	uint32_t store_used, store_size;
+
+	if ( !gl3_stats_on )
+		return;
+
+	now = ri.Milliseconds();
+	if ( gl3_stat_last_ms && now - gl3_stat_last_ms < 1000 )
+		return;
+
+	store_used = gl3_store_cur >= 0 ? gl3_store[gl3_store_cur].used : 0;
+	store_size = gl3_store_cur >= 0 ? gl3_store[gl3_store_cur].size : 0;
+
+	ri.Printf( PRINT_ALL,
+		"[GL3:frame] t=%dms frames=%d draws=%u indexed=%u verts=%u indexes=%u attr=%u "
+		"sends=%u bytes=%llu store=%u/%u peak=%u fallbacks=%u\n",
+		gl3_stat_last_ms ? now - gl3_stat_last_ms : now, gl3_stat_frames,
+		gl3_stats.draws, gl3_stats.indexed, gl3_stats.verts, gl3_stats.indexes,
+		gl3_stats.attr_ptrs, gl3_stats.sends,
+		(unsigned long long)gl3_stats.send_bytes,
+		store_used, store_size, gl3_stats.store_used_peak, gl3_stats.store_fallbacks );
+	ri.Printf( PRINT_ALL,
+		"[GL3:dedupe] state=%u/%u tex=%u/%u unif=%u/%u prog=%u/%u ubo=%u late=%d\n",
+		gl3_stats.state_issued, gl3_stats.state_skipped,
+		gl3_stats.tex_issued, gl3_stats.tex_skipped,
+		gl3_stats.unif_issued, gl3_stats.unif_skipped,
+		gl3_stats.prog_issued, gl3_stats.prog_skipped,
+		gl3_stats.ubo_skipped, gl3_late_programs );
+
+	gl3_stat_last_ms = now;
+	gl3_stat_frames = 0;
+	Com_Memset( &gl3_stats, 0, sizeof( gl3_stats ) );
+}
+
 void vk_end_frame( void )
 {
 	if ( vk.frame_count == 0 )
@@ -3287,6 +3786,10 @@ void vk_end_frame( void )
 	}
 
 	gl3_frame_active = qfalse;
+
+	if ( gl3_stats_on )
+		gl3_stat_frames++;
+	GL3_PrintFrameStats();
 }
 
 void vk_present_frame( void )
@@ -3363,6 +3866,11 @@ void vk_present_frame( void )
 	// present path is reported here with the pass name).
 	GL3_CHECK( "present / gamma composite" );
 
+	// The composite wrote target and state directly; the next frame must
+	// re-apply everything it relies on.
+	GL3_InvalidateState();
+	GL3_InvalidateTextures();
+
 	GL3_PlatformSwapBuffers();
 }
 
@@ -3402,6 +3910,7 @@ void vk_bind_pipeline( uint32_t pipeline )
 {
 	const Vk_Pipeline_Def *def;
 	gl3_program_t *prog;
+	qboolean same_pipeline;
 
 	if ( pipeline >= vk.pipelines_count ) {
 		ri.Printf( PRINT_WARNING, "GLES3: bind_pipeline out of range %u\n", pipeline );
@@ -3410,6 +3919,7 @@ void vk_bind_pipeline( uint32_t pipeline )
 
 	gl3_pipeline = (int)pipeline;
 	def = &vk.pipelines[pipeline].def;
+	same_pipeline = ( gl3_dedupe && (int)pipeline == gl3_bound_pipeline ) ? qtrue : qfalse;
 
 	// 2D transition: normalise the target and the fixed-function state *before*
 	// this pipeline's own state is applied, so the 2D draw can never inherit a
@@ -3436,42 +3946,52 @@ void vk_bind_pipeline( uint32_t pipeline )
 		qglDisable( GL_POLYGON_OFFSET_FILL );
 		qglColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
 		qglDepthMask( GL_FALSE );
+		gl3_bound_pipeline = -1;
+		GL3_InvalidateState();
+		GL3_InvalidateUniforms();
 		return;
 	}
 
 	GL3_UseProgram( prog->program );
 	GL3_SetState( def );
 
-	// Per-pipeline constants expressible as uniforms.
-	if ( prog->loc_identity_color >= 0 )
-		qglUniform1f( prog->loc_identity_color, (float)def->color.rgb / 255.0f );
-	if ( prog->loc_identity_alpha >= 0 )
-		qglUniform1f( prog->loc_identity_alpha, (float)def->color.alpha / 255.0f );
-	if ( prog->loc_abs_light >= 0 )
-		qglUniform1i( prog->loc_abs_light, def->abs_light ? 1 : 0 );
-	if ( prog->loc_acff >= 0 )
-		qglUniform1i( prog->loc_acff, def->fog_stage ? def->acff : 0 );
-	if ( prog->loc_tex_mode >= 0 )
-		qglUniform1i( prog->loc_tex_mode, prog->tex_mode );
-	if ( prog->loc_color_mode >= 0 )
-		qglUniform1i( prog->loc_color_mode, prog->color_mode );
+	// Per-pipeline constants expressible as uniforms. They are a function of
+	// the def only, and GL program state survives across draws (and frames), so
+	// when the same pipeline index is bound again the whole block is already in
+	// the program. The uniform cache below makes each individual call a no-op
+	// anyway; skipping the block removes the cache probes too.
+	if ( same_pipeline ) {
+		GL3_STAT( gl3_stats.prog_skipped++ );
+	} else {
+		GL3_STAT( gl3_stats.prog_issued++ );
 
-	// Alpha test function from the state bits (same mapping as the Vulkan
-	// specialization constants).
-	if ( prog->loc_alpha_test_func >= 0 ) {
-		unsigned int atest = def->state_bits & GLS_ATEST_BITS;
-		int func = 0;
-		float value = 0.0f;
+		GL3_Uniform1f( prog->program, prog->loc_identity_color,
+			(float)def->color.rgb / 255.0f );
+		GL3_Uniform1f( prog->program, prog->loc_identity_alpha,
+			(float)def->color.alpha / 255.0f );
+		GL3_Uniform1i( prog->program, prog->loc_abs_light, def->abs_light ? 1 : 0 );
+		GL3_Uniform1i( prog->program, prog->loc_acff, def->fog_stage ? def->acff : 0 );
+		GL3_Uniform1i( prog->program, prog->loc_tex_mode, prog->tex_mode );
+		GL3_Uniform1i( prog->program, prog->loc_color_mode, prog->color_mode );
 
-		switch ( atest ) {
-		case GLS_ATEST_GT_0:  func = 1; value = 0.0f; break;
-		case GLS_ATEST_LT_80: func = 2; value = 0.5f; break;
-		case GLS_ATEST_GE_80: func = 3; value = 0.5f; break;
-		default: func = 0; value = 0.0f; break;
+		// Alpha test function from the state bits (same mapping as the Vulkan
+		// specialization constants).
+		if ( prog->loc_alpha_test_func >= 0 ) {
+			unsigned int atest = def->state_bits & GLS_ATEST_BITS;
+			int func = 0;
+			float value = 0.0f;
+
+			switch ( atest ) {
+			case GLS_ATEST_GT_0:  func = 1; value = 0.0f; break;
+			case GLS_ATEST_LT_80: func = 2; value = 0.5f; break;
+			case GLS_ATEST_GE_80: func = 3; value = 0.5f; break;
+			default: func = 0; value = 0.0f; break;
+			}
+			GL3_Uniform1i( prog->program, prog->loc_alpha_test_func, func );
+			GL3_Uniform1f( prog->program, prog->loc_alpha_test_value, value );
 		}
-		qglUniform1i( prog->loc_alpha_test_func, func );
-		if ( prog->loc_alpha_test_value >= 0 )
-			qglUniform1f( prog->loc_alpha_test_value, value );
+
+		gl3_bound_pipeline = (int)pipeline;
 	}
 
 	// Vertex colours are always in the uniform block; the block layout does not
@@ -3480,9 +4000,83 @@ void vk_bind_pipeline( uint32_t pipeline )
 	vk.cmd->last_pipeline = (VkPipeline)(uintptr_t)pipeline;
 }
 
+// Byte offset of one static-world attribute inside the VBO blob. vk_vbo.c
+// allocates, per shader: the index block (iboOffset), xyz (vboOffset), normals
+// (normalOffset) and then the stage colours/texcoords; every index in the blob
+// was shifted by the shader's whole vertex count, so one attribute base serves
+// every run of that shader.
+static uint32_t GL3_VboAttrOffset( const shaderStage_t *stage, int loc )
+{
+	switch ( loc ) {
+	case 0: return (uint32_t)tess.shader->vboOffset;
+	case 1: return stage ? stage->rgb_offset[0] : 0;
+	case 2: return stage ? stage->tex_offset[0] : 0;
+	case 3: return stage ? stage->tex_offset[1] : 0;
+	case 4: return stage ? stage->tex_offset[2] : 0;
+	case 5: return (uint32_t)tess.shader->normalOffset;
+	case 6: return stage ? stage->rgb_offset[1] : 0;
+	case 7: return stage ? stage->rgb_offset[2] : 0;
+	}
+	return 0;
+}
+
+// Point the program's declared inputs at the static world blob. No per-item
+// vertex offset is needed: VBO_AddGeometry shifted every index by the shader's
+// own curVertexes, so the index values already address the shader's block.
+static void GL3_BindWorldGeometry( uint32_t flags )
+{
+	const shaderStage_t *stage = NULL;
+	uint32_t mask = 0;
+	int i;
+
+	if ( !gl3_world_vbo ) {
+		gl3_draw_skip = qtrue;
+		return;
+	}
+	if ( gl3_pipeline >= 0 && gl3_pipeline < (int)vk.pipelines_count ) {
+		const gl3_program_t *prog = GL3_GetProgram( &vk.pipelines[gl3_pipeline].def );
+
+		if ( prog )
+			mask = prog->attrib_mask;
+	}
+	if ( tess.vboStage >= 0 && tess.vboStage < MAX_SHADER_STAGES )
+		stage = tess.shader->stages[tess.vboStage];
+
+	// Position is always present in the blob (VBO_AddGeometry allocates it for
+	// every shader), and every vertex shader that declares it needs it.
+	if ( mask & ( 1u << 0 ) )
+		flags |= TESS_XYZ;
+
+	GL3_BindArrayBuffer( gl3_world_vbo );
+	gl3_draw_vbo = gl3_world_vbo;
+
+	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+		const gl3_attr_def_t *a = &gl3_attr_defs[i];
+
+		if ( ( flags & a->flag ) && ( mask & ( 1u << a->loc ) ) ) {
+			qglEnableVertexAttribArray( a->loc );
+			qglVertexAttribPointer( a->loc, a->size, a->type, a->normalized, a->stride,
+				(const void *)(uintptr_t)GL3_VboAttrOffset( stage, a->loc ) );
+			if ( gl3_stats_on )
+				gl3_stats.attr_ptrs++;
+		} else if ( mask & ( 1u << a->loc ) ) {
+			// Declared but not supplied: the shader must read the generic
+			// default, not a pointer an earlier dynamic draw left behind.
+			qglDisableVertexAttribArray( a->loc );
+		}
+	}
+}
+
 void vk_bind_geometry( uint32_t flags )
 {
 	gl3_geometry_flags = flags;
+
+#ifdef USE_VBO
+	if ( tess.vboIndex ) {
+		GL3_BindWorldGeometry( flags );
+		return;
+	}
+#endif
 }
 
 // Attribute layout mirrors the Vulkan input state: loc0 xyz, loc1 colour0,
@@ -3543,36 +4137,53 @@ static void GL3_BindLightingGeometry( int bundle )
 
 	qglBindVertexArray( gl3_vao );
 
-	// Stage the three slices on the CPU, then hand the driver one write: a
-	// memcpy into this frame's persistent store, or one glBufferSubData into the
-	// per-frame orphaned store (see the gl3_store[] block comment).
+	// Resolve every source first (a NULL array is a front-end contract
+	// violation and becomes the shared zero block, named once), then reserve the
+	// whole draw and copy each slice straight to its destination: into the
+	// persistent mapping for a mapped store (one memcpy per draw and no staging
+	// pass), into the CPU staging image otherwise (one driver send for the
+	// whole draw).
 	for ( i = 0; i < 3; i++ ) {
 		GLsizeiptr bytes = (GLsizeiptr)count * layout[i].stride;
-		const void *p = src[i];
 
-		if ( !p ) {
+		if ( !src[i] ) {
 			if ( !gl3_attr_anomaly_reported ) {
 				gl3_attr_anomaly_reported = qtrue;
 				ri.Printf( PRINT_WARNING, "GLES3: lighting input %d has no source array "
 					"(count=%d bundle=%d) -- using zeros\n", layout[i].loc, count, bundle );
 			}
-			p = gl3_zero_attr;
+			src[i] = gl3_zero_attr;
 		}
 
 		soff[i] = offset;
-		Com_Memcpy( gl3_vbo_cpu + offset, p, (size_t)bytes );
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
 	}
 
 	fast = GL3_StoreReserve( 4, total, &base );
-	if ( fast ) {
+	if ( fast && GL3_StoreIsMapped() ) {
+		byte *dst = gl3_store_frame->mapped + base;
+
 		gl3_draw_vbo = gl3_store_frame->buffer;
-		GL3_StoreWrite( base, gl3_vbo_cpu, total );
+		for ( i = 0; i < 3; i++ )
+			Com_Memcpy( dst + soff[i], src[i], (size_t)count * layout[i].stride );
+	} else if ( fast ) {
+		byte *dst = gl3_vbo_cpu;
+
+		gl3_draw_vbo = gl3_store_frame->buffer;
+		for ( i = 0; i < 3; i++ )
+			Com_Memcpy( dst + soff[i], src[i], (size_t)count * layout[i].stride );
+		GL3_StoreWrite( base, dst, total );
 	} else {
 		base = 0;
 		gl3_draw_vbo = gl3_vbo;
+		for ( i = 0; i < 3; i++ )
+			Com_Memcpy( gl3_vbo_cpu + soff[i], src[i], (size_t)count * layout[i].stride );
 		GL3_BindArrayBuffer( gl3_vbo );
 		qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
+		if ( gl3_stats_on ) {
+			gl3_stats.sends++;
+			gl3_stats.send_bytes += total;
+		}
 	}
 
 	GL3_BindArrayBuffer( gl3_draw_vbo );
@@ -3581,6 +4192,8 @@ static void GL3_BindLightingGeometry( int bundle )
 		qglVertexAttribPointer( layout[i].loc, layout[i].size, GL_FLOAT, GL_FALSE,
 			layout[i].stride, (const void *)(uintptr_t)( base + soff[i] ) );
 	}
+	if ( gl3_stats_on )
+		gl3_stats.attr_ptrs += 3;
 }
 
 // Upload this stage's vertex inputs into the fixed stream buffer.
@@ -3676,24 +4289,27 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 	}
 
 	uint32_t soff[GL3_ATTR_COUNT];
+	const void *srcs[GL3_ATTR_COUNT];
 	uint32_t base = 0;
 	qboolean fast;
 
 	qglBindVertexArray( gl3_vao );
 
-	// Pack every consumed input into the CPU staging image first, then hand the
-	// driver one write for the whole draw: a memcpy into this frame's
-	// persistent-mapped store, or one glBufferSubData into the per-frame
-	// orphaned store. The old loop issued one driver upload per attribute (3..8
-	// on the multitexture/blend permutations) and, on Adreno, that meant an
-	// allocate/zero/map/cache-clean per send (see the gl3_store[] block
-	// comment).
+	// Resolve every consumed input first (a NULL source is a front-end
+	// contract violation and becomes the shared zero block, named once), then
+	// reserve the whole draw and copy each slice to its destination. On the
+	// persistent-mapped arm that destination is the mapping itself, so a draw
+	// costs one memcpy per attribute and no staging pass; otherwise the slices
+	// are packed into the CPU staging image and handed over in one send. The
+	// old loop issued one driver upload per attribute (3..8 on the
+	// multitexture/blend permutations), and on Adreno that meant an
+	// allocate/zero/map/cache-clean per send (see the gl3_store[] comment).
 	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
 		const gl3_attr_def_t *a = &gl3_attr_defs[i];
 		GLsizeiptr bytes;
-		const void *src;
 
 		soff[i] = 0;
+		srcs[i] = NULL;
 		if ( !( consumed & a->flag ) ) {
 			// Declared by the program but not supplied by this stage: disabling
 			// the array makes the shader read the generic default (0,0,0,1)
@@ -3704,8 +4320,8 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 		}
 
 		bytes = (GLsizeiptr)count * a->stride;
-		src = GL3_AttrSource( a->loc );
-		if ( !src ) {
+		srcs[i] = GL3_AttrSource( a->loc );
+		if ( !srcs[i] ) {
 			if ( !gl3_attr_anomaly_reported ) {
 				gl3_attr_anomaly_reported = qtrue;
 				ri.Printf( PRINT_WARNING,
@@ -3713,23 +4329,50 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 					"(count=%d flags=0x%x mask=0x%x) -- using zeros\n",
 					a->loc, a->name, count, flags, mask );
 			}
-			src = gl3_zero_attr;
+			srcs[i] = gl3_zero_attr;
 		}
 
 		soff[i] = offset;
-		Com_Memcpy( gl3_vbo_cpu + offset, src, (size_t)bytes );
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
 	}
 
 	fast = GL3_StoreReserve( 4, total, &base );
-	if ( fast ) {
+	if ( fast && GL3_StoreIsMapped() ) {
+		byte *dst = gl3_store_frame->mapped + base;
+
 		gl3_draw_vbo = gl3_store_frame->buffer;
-		GL3_StoreWrite( base, gl3_vbo_cpu, total );
+		for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+			const gl3_attr_def_t *a = &gl3_attr_defs[i];
+
+			if ( consumed & a->flag )
+				Com_Memcpy( dst + soff[i], srcs[i], (size_t)count * a->stride );
+		}
+	} else if ( fast ) {
+		byte *dst = gl3_vbo_cpu;
+
+		gl3_draw_vbo = gl3_store_frame->buffer;
+		for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+			const gl3_attr_def_t *a = &gl3_attr_defs[i];
+
+			if ( consumed & a->flag )
+				Com_Memcpy( dst + soff[i], srcs[i], (size_t)count * a->stride );
+		}
+		GL3_StoreWrite( base, dst, total );
 	} else {
 		base = 0;
 		gl3_draw_vbo = gl3_vbo;
+		for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+			const gl3_attr_def_t *a = &gl3_attr_defs[i];
+
+			if ( consumed & a->flag )
+				Com_Memcpy( gl3_vbo_cpu + soff[i], srcs[i], (size_t)count * a->stride );
+		}
 		GL3_BindArrayBuffer( gl3_vbo );
 		qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
+		if ( gl3_stats_on ) {
+			gl3_stats.sends++;
+			gl3_stats.send_bytes += total;
+		}
 	}
 
 	GL3_BindArrayBuffer( gl3_draw_vbo );
@@ -3742,11 +4385,22 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 		qglEnableVertexAttribArray( a->loc );
 		qglVertexAttribPointer( a->loc, a->size, a->type, a->normalized, a->stride,
 			(const void *)(uintptr_t)( base + soff[i] ) );
+		if ( gl3_stats_on )
+			gl3_stats.attr_ptrs++;
 	}
 }
 
 void vk_bind_index( void )
 {
+#ifdef USE_VBO
+	if ( tess.vboIndex ) {
+		// The VBO run owns the index buffer (VBO_RenderIBOItems); issuing the
+		// tessellation index list here would be overwritten anyway, and on the
+		// static path the tess arrays were never filled.
+		gl3_cmd.num_indexes = 0;
+		return;
+	}
+#endif
 	vk_bind_index_ext( tess.numIndexes, tess.indexes );
 }
 
@@ -3779,6 +4433,10 @@ void vk_bind_index_ext( const int numIndexes, const uint32_t *indexes )
 				GL3_BindElementBuffer( gl3_draw_ibo );
 				qglBufferSubData( GL_ELEMENT_ARRAY_BUFFER, (GLintptr)base,
 					(GLsizeiptr)bytes, indexes );
+				if ( gl3_stats_on ) {
+					gl3_stats.sends++;
+					gl3_stats.send_bytes += bytes;
+				}
 			}
 			gl3_draw_index_offset = base;
 		} else {
@@ -3787,44 +4445,146 @@ void vk_bind_index_ext( const int numIndexes, const uint32_t *indexes )
 			gl3_draw_index_offset = 0;
 			GL3_BindElementBuffer( gl3_ibo );
 			qglBufferSubData( GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)bytes, indexes );
+			if ( gl3_stats_on ) {
+				gl3_stats.sends++;
+				gl3_stats.send_bytes += bytes;
+			}
 		}
 		GL3_BindElementBuffer( gl3_draw_ibo );
 	}
 	gl3_cmd.num_indexes = numIndexes;
 }
 
+// Static-world index runs below MIN_IBO_RUN go to a host-visible buffer instead
+// of a device-local run (vk_vbo.c VBO_AddItemDataToSoftBuffer). Vulkan appends
+// them to its geometry buffer and returns the byte offset; here they are staged
+// in CPU memory and uploaded once per frame at the first bind, so a frame with
+// many short runs still costs one driver copy.
 uint32_t vk_tess_index( uint32_t numIndexes, const void *src )
 {
-	// Unused by this backend (indices go to gl3_ibo directly), kept for the
-	// shared front end's VBO plumbing.
-	(void)numIndexes; (void)src;
-	return ~0U;
+	uint32_t bytes = numIndexes * (uint32_t)sizeof( glIndex_t );
+	uint32_t offset;
+
+	if ( !src || !numIndexes )
+		return ~0U;
+
+	if ( gl3_soft_used + bytes > gl3_soft_cpu_size ) {
+		uint32_t want = gl3_soft_cpu_size ? gl3_soft_cpu_size : ( 64u * 1024u );
+		byte *grown;
+
+		while ( want < gl3_soft_used + bytes )
+			want *= 2;
+
+		grown = (byte *)ri.Malloc( (int)want );
+		if ( !grown ) {
+			if ( !gl3_attr_anomaly_reported ) {
+				gl3_attr_anomaly_reported = qtrue;
+				ri.Printf( PRINT_WARNING, "GLES3: static VBO soft index buffer out of memory\n" );
+			}
+			return ~0U;
+		}
+		if ( gl3_soft_cpu ) {
+			Com_Memcpy( grown, gl3_soft_cpu, gl3_soft_used );
+			ri.Free( gl3_soft_cpu );
+		}
+		gl3_soft_cpu = grown;
+		gl3_soft_cpu_size = want;
+
+		// The GL buffer is re-specified lazily on the next bind.
+		if ( gl3_soft_ibo ) {
+			GLuint old = gl3_soft_ibo;
+
+			gl3_soft_ibo = 0;
+			gl3_soft_ibo_size = 0;
+			gl3_soft_uploaded = 0;
+			if ( gl3_bound_ibo == old )
+				gl3_bound_ibo = 0;
+			qglDeleteBuffers( 1, &old );
+		}
+	}
+
+	offset = gl3_soft_used;
+	Com_Memcpy( gl3_soft_cpu + offset, src, (size_t)bytes );
+	gl3_soft_used += bytes;
+	gl3_soft_dirty = qtrue;
+	return offset;
 }
 
 void vk_bind_index_buffer( VkBuffer buffer, uint32_t offset )
 {
-	(void)buffer; (void)offset;
+	GLuint handle = (GLuint)(uintptr_t)buffer;
+
+	gl3_static_index_base = offset;
+
+	if ( gl3_world_vbo && handle == gl3_world_vbo ) {
+		GL3_BindElementBuffer( gl3_world_vbo );
+		return;
+	}
+
+	// Host-visible run (buffer is the front end's sentinel, not a GL name).
+	if ( !gl3_soft_ibo ) {
+		qglGenBuffers( 1, &gl3_soft_ibo );
+		if ( !gl3_soft_ibo )
+			return;
+		gl3_soft_ibo_size = 0;
+		gl3_soft_uploaded = 0;
+	}
+	GL3_BindElementBuffer( gl3_soft_ibo );
+	if ( gl3_soft_ibo_size < gl3_soft_cpu_size ) {
+		qglBufferData( GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)gl3_soft_cpu_size, NULL, GL_STREAM_DRAW );
+		gl3_soft_ibo_size = gl3_soft_cpu_size;
+		gl3_soft_uploaded = 0;
+	}
+	if ( gl3_soft_dirty && gl3_soft_used > gl3_soft_uploaded ) {
+		qglBufferSubData( GL_ELEMENT_ARRAY_BUFFER, (GLintptr)gl3_soft_uploaded,
+			(GLsizeiptr)( gl3_soft_used - gl3_soft_uploaded ),
+			gl3_soft_cpu + gl3_soft_uploaded );
+		gl3_soft_uploaded = gl3_soft_used;
+		gl3_soft_dirty = qfalse;
+		if ( gl3_stats_on ) {
+			gl3_stats.sends++;
+			gl3_stats.send_bytes += gl3_soft_used;
+		}
+	}
 }
 
 void vk_draw_indexed( uint32_t indexCount, uint32_t firstIndex )
 {
 	if ( !indexCount )
 		return;
-	qglDrawElements( GL_TRIANGLES, (GLsizei)indexCount, GL_UNSIGNED_INT,
-		(const void *)(uintptr_t)( firstIndex * sizeof( glIndex_t ) ) );
+	// firstIndex is in index units (Vulkan's firstIndex, and vk_vbo.c's
+	// index_offset/soft_offset contract); GL wants bytes.
+	qglDrawElements( gl3_vbo_draw_mode, (GLsizei)indexCount, GL_UNSIGNED_INT,
+		(const void *)(uintptr_t)( gl3_static_index_base +
+			firstIndex * (uint32_t)sizeof( glIndex_t ) ) );
+	GL3_STAT( gl3_stats.draws++ );
+	GL3_STAT( gl3_stats.indexed++ );
+	GL3_STAT( gl3_stats.indexes += indexCount );
 }
 
 static void GL3_BindTextureUnit( int unit, VkDescriptorSet descriptor )
 {
 	GLuint tex = GL3_TextureFromDescriptor( descriptor );
 
+	if ( unit < 0 || unit >= GL3_TEX_UNITS )
+		return;
 	if ( !tex )
 		tex = tr.whiteImage ? (GLuint)(uintptr_t)tr.whiteImage->handle : 0;
 	if ( !tex )
 		return;
 
+	// EF2 tr_backend.c GL_Bind: the driver keeps the binding per unit, so a
+	// repeated (unit, texture) pair is a validation pass that changes nothing.
+	if ( gl3_dedupe && gl3_tex_unit_valid[unit] && gl3_tex_unit[unit] == tex ) {
+		GL3_STAT( gl3_stats.tex_skipped++ );
+		return;
+	}
+
 	qglActiveTexture( GL_TEXTURE0 + unit );
 	qglBindTexture( GL_TEXTURE_2D, tex );
+	gl3_tex_unit[unit] = tex;
+	gl3_tex_unit_valid[unit] = qtrue;
+	GL3_STAT( gl3_stats.tex_issued++ );
 }
 
 static void GL3_UploadUniforms( void )
@@ -3838,6 +4598,18 @@ static void GL3_UploadUniforms( void )
 		offset = 0;
 	src = gl3_uniform_stage + offset;
 
+	// P17: a 2D page repeats the same block for most of its widgets. If the
+	// exact block is still bound from this frame, appending it again and
+	// re-pointing the binding only buys a driver call. Same-frame only: the
+	// rotating stores are reused GL3_STORE_COUNT frames later, so the block
+	// bytes are guaranteed untouched while this test can match.
+	if ( gl3_dedupe && gl3_ubo_last_frame == gl3_frame_serial &&
+	     gl3_draw_ubo == gl3_ubo_last_buffer &&
+	     memcmp( src, &gl3_ubo_last_value, size ) == 0 ) {
+		GL3_STAT( gl3_stats.ubo_skipped++ );
+		return;
+	}
+
 	// The block goes into this frame's geometry store like the vertices, at an
 	// offset that respects GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, so a draw costs a
 	// memcpy plus one glBindBufferRange instead of a driver-side copy.
@@ -3848,15 +4620,24 @@ static void GL3_UploadUniforms( void )
 		} else {
 			GL3_BindArrayBuffer( gl3_store_frame->buffer );
 			qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)base, (GLsizeiptr)size, src );
+			GL3_STAT( gl3_stats.sends++ );
+			GL3_STAT( gl3_stats.send_bytes += size );
 		}
 	} else {
 		gl3_draw_ubo = gl3_ubo;
 		base = 0;
 		qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
 		qglBufferSubData( GL_UNIFORM_BUFFER, 0, (GLsizeiptr)size, src );
+		GL3_STAT( gl3_stats.sends++ );
+		GL3_STAT( gl3_stats.send_bytes += size );
 	}
 
 	qglBindBufferRange( GL_UNIFORM_BUFFER, 0, gl3_draw_ubo, (GLintptr)base, (GLsizeiptr)size );
+
+	gl3_ubo_last_buffer = gl3_draw_ubo;
+	gl3_ubo_last_offset = base;
+	gl3_ubo_last_frame = gl3_frame_serial;
+	Com_Memcpy( &gl3_ubo_last_value, src, size );
 }
 
 // The front end bakes the primitive topology into the pipeline def and the
@@ -3968,17 +4749,17 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 	}
 
 	if ( prog->loc_mvp >= 0 )
-		qglUniformMatrix4fv( prog->loc_mvp, 1, GL_FALSE, gl3_mvp );
+		GL3_UniformMatrix4fv( prog->program, prog->loc_mvp, gl3_mvp );
 
 	GL3_UploadUniforms();
 
 	// Set the sampler units explicitly so a driver that ignores
 	// layout(binding=) still samples the right textures. Unit 3 is the fog map
 	// for gen_frag (FOG_COLLAPSE), light_frag (FOG_ONLY) and fog.frag.
-	if ( prog->loc_texture0 >= 0 ) qglUniform1i( prog->loc_texture0, 0 );
-	if ( prog->loc_texture1 >= 0 ) qglUniform1i( prog->loc_texture1, 1 );
-	if ( prog->loc_texture2 >= 0 ) qglUniform1i( prog->loc_texture2, 2 );
-	if ( prog->loc_fog_texture >= 0 ) qglUniform1i( prog->loc_fog_texture, 3 );
+	GL3_Uniform1i( prog->program, prog->loc_texture0, 0 );
+	GL3_Uniform1i( prog->program, prog->loc_texture1, 1 );
+	GL3_Uniform1i( prog->program, prog->loc_texture2, 2 );
+	GL3_Uniform1i( prog->program, prog->loc_fog_texture, 3 );
 
 	// TYPE_FOG_ONLY is a per-surface pass, exactly like the Vulkan path:
 	// RB_FogPass re-draws the surface tessellation it just shaded with the fog
@@ -3986,6 +4767,26 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 	// re-issued by the front end only when a dlight narrowed it). fog.vert
 	// transforms in_position and derives the fog texture coordinates from it,
 	// so the xyz stream goes through the normal attribute path below.
+
+#ifdef USE_VBO
+	// Static world run: the vertices live in the map-load VBO and
+	// vk_bind_geometry() already pointed this stage's attributes into it, so
+	// there is nothing to pack. VBO_RenderIBOItems() issues one draw per merged
+	// device-local run plus one for the short host-visible runs (vk_vbo.c).
+	if ( tess.vboIndex ) {
+		if ( !gl3_world_vbo ) {
+			if ( !gl3_attr_anomaly_reported ) {
+				gl3_attr_anomaly_reported = qtrue;
+				ri.Printf( PRINT_WARNING, "GLES3: VBO surface without a static world "
+					"buffer (r_vbo changed after map load?) -- draw skipped\n" );
+			}
+			return;
+		}
+		gl3_vbo_draw_mode = mode;
+		VBO_RenderIBOItems();
+		return;
+	}
+#endif
 
 	// The per-pixel lighting program reads loc0 xyz, loc1 st, loc2 normal,
 	// which vk_bind_lighting selected from the lit surface's own arrays.
@@ -4009,9 +4810,15 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 			GL3_BindElementBuffer( gl3_draw_ibo );
 			qglDrawElements( mode, gl3_cmd.num_indexes, GL_UNSIGNED_INT,
 				(const void *)(uintptr_t)gl3_draw_index_offset );
+			GL3_STAT( gl3_stats.draws++ );
+			GL3_STAT( gl3_stats.indexed++ );
+			GL3_STAT( gl3_stats.indexes += (uint32_t)gl3_cmd.num_indexes );
+			GL3_STAT( gl3_stats.verts += (uint32_t)tess.numVertexes );
 		}
 	} else if ( tess.numVertexes > 0 ) {
 		qglDrawArrays( mode, 0, tess.numVertexes );
+		GL3_STAT( gl3_stats.draws++ );
+		GL3_STAT( gl3_stats.verts += (uint32_t)tess.numVertexes );
 	}
 }
 
@@ -4085,10 +4892,55 @@ qboolean vk_bloom( void )
 	return qtrue;
 }
 
+// ---------------------------------------------------------------------------
+// Static world VBO (r_vbo). vk_vbo.c does the build; this hook owns the GL
+// buffer. The blob holds indexes, xyz, normals and the per-stage colours/UVs
+// for every static surface, indexed by tess.shader's offsets, so one uploaded
+// buffer serves the whole map and the per-frame vertex pack disappears for
+// those surfaces.
+// ---------------------------------------------------------------------------
+qboolean vk_static_vbo_enabled( void )
+{
+	// Vulkan answers from r_vbo directly. GLES3 ships the arena off: the cvar is
+	// shared with Vulkan, whose sessions archive their default 1 into the same
+	// config, so only a value set after this renderer initialised (a console
+	// `/r_vbo 1` before the map loads) enables it.
+	return ( r_vbo && r_vbo->integer && r_vbo->modificationCount != gl3_r_vbo_seen )
+		? qtrue : qfalse;
+}
+
+
 qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 {
-	(void)vbo_data; (void)vbo_size;
-	return qfalse;	// static world VBO caching not implemented; dynamic path is used
+	if ( gl3_world_vbo ) {
+		GLuint old = gl3_world_vbo;
+
+		gl3_world_vbo = 0;
+		gl3_world_vbo_size = 0;
+		if ( gl3_bound_ibo == old )
+			gl3_bound_ibo = 0;
+		if ( gl3_bound_vbo == old )
+			gl3_bound_vbo = 0;
+		qglDeleteBuffers( 1, &old );
+	}
+	vk.vbo.vertex_buffer = (VkBuffer)0;
+
+	if ( !vbo_data || vbo_size <= 0 )
+		return qfalse;
+
+	qglGenBuffers( 1, &gl3_world_vbo );
+	if ( !gl3_world_vbo )
+		return qfalse;
+
+	qglBindBuffer( GL_ARRAY_BUFFER, gl3_world_vbo );
+	qglBufferData( GL_ARRAY_BUFFER, (GLsizeiptr)vbo_size, vbo_data, GL_STATIC_DRAW );
+	gl3_bound_vbo = gl3_world_vbo;
+	gl3_world_vbo_size = (uint32_t)vbo_size;
+	vk.vbo.vertex_buffer = (VkBuffer)(uintptr_t)gl3_world_vbo;
+
+	ri.Printf( PRINT_ALL, "GLES3: static world VBO %u KB uploaded (r_vbo 1)\n",
+		gl3_world_vbo_size / 1024 );
+	return qtrue;
 }
 
 const char *vk_format_string( VkFormat format )
@@ -4102,43 +4954,11 @@ const char *vk_format_string( VkFormat format )
 }
 
 // ---------------------------------------------------------------------------
-// VBO helpers: the shared front end calls these under USE_VBO. Static-geometry
-// caching is not implemented, so they degrade to the dynamic path (the
-// tessellation arrays are uploaded per draw above).
+// VBO queue helpers live in renderervk/vk_vbo.c, which is compiled into this
+// module (src/CMakeLists.txt). It only needs the four hooks above plus the
+// static world buffer; the module used to stub every VBO_* entry point because
+// vk_vbo.c was excluded, which left static world geometry streamed per frame.
 // ---------------------------------------------------------------------------
-
-void VBO_PrepareQueues( void )
-{
-}
-
-void VBO_RenderIBOItems( void )
-{
-}
-
-void VBO_ClearQueue( void )
-{
-}
-
-void VBO_UnBind( void )
-{
-#ifdef USE_VBO
-	tess.vboIndex = 0;
-#endif
-}
-
-void VBO_Flush( void )
-{
-}
-
-void VBO_PushData( int itemIndex, shaderCommands_t *input )
-{
-	(void)itemIndex; (void)input;
-}
-
-void VBO_QueueItem( int itemIndex )
-{
-	(void)itemIndex;
-}
 
 // ---------------------------------------------------------------------------
 // Module surface
@@ -4325,14 +5145,7 @@ static void GL3_TestFlare( gl3_flare_t *f )
 	GLuint prevProgram;
 	int x0, y0;
 
-	if ( !gl3_flare_prog ) {
-		gl3_flare_prog = GL3_LinkProgram( "color.vert", "color.frag", NULL );
-		if ( gl3_flare_prog ) {
-			GLint loc = qglGetUniformLocation( gl3_flare_prog, "color_mode" );
-			if ( loc >= 0 ) qglUniform1i( loc, 0 );
-			gl3_flare_mvp_loc = qglGetUniformLocation( gl3_flare_prog, "mvp" );
-		}
-	}
+	GL3_EnsureFlareProgram();
 	if ( !gl3_flare_prog || !gl3_flare_vbo || !f->query )
 		return;
 
@@ -4382,6 +5195,9 @@ static void GL3_TestFlare( gl3_flare_t *f )
 	qglDepthMask( GL_FALSE );
 	GL3_UseProgram( prevProgram );
 	gl3_bound_vbo = 0;	// the flare VBO is still bound; the next draw re-binds
+	// The visibility pass wrote depth/cull/blend/colour-mask directly.
+	GL3_InvalidateState();
+	GL3_InvalidateTextures();
 }
 
 void RB_RenderFlares( void )
@@ -4449,17 +5265,16 @@ void RB_RenderFlares( void )
 	}
 
 	backEnd.projection2D = qfalse;
+	// The flare quads ran through the 2D phase and left its target/state behind.
+	GL3_InvalidateState();
+	GL3_InvalidateTextures();
+	GL3_InvalidateUniforms();
 }
 
 // ---------------------------------------------------------------------------
-// Static world-geometry VBO cache
-//
-// vk_vbo.c builds an interleaved world VBO for static surfaces. GLES uses the
-// dynamic tessellation path instead (attributes are streamed per draw), so the
-// world is rendered from the front end's arrays; this hook is a no-op.
+// Static world-geometry VBO cache: renderervk/vk_vbo.c (compiled into this
+// module) owns R_BuildWorldVBO and the queue, and calls vk_alloc_vbo above.
+// With r_vbo 0 (the GLES3 default until the device visual gate passes) the
+// builder returns before allocating, the front end tessellates per frame, and
+// the draw path is byte-identical to the streaming path.
 // ---------------------------------------------------------------------------
-
-void R_BuildWorldVBO( msurface_t *surf, int surfCount )
-{
-	(void)surf; (void)surfCount;
-}

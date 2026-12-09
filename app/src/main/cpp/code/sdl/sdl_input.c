@@ -98,6 +98,10 @@ static cvar_t *in_joystick          = NULL;
 static cvar_t *in_joystickThreshold = NULL;
 static cvar_t *in_joystickNo        = NULL;
 static cvar_t *in_joystickUseAnalog = NULL;
+// PORT-ONLY pad poll throttle (EF2's in_padPollUsec). 1000us is one poll per
+// millisecond; 0 restores the per-pass poll for an A/B.
+static cvar_t *in_padPollUsec       = NULL;
+static int     in_lastPadPoll       = 0;
 /* Force feedback (desktop): weapon-fire and damage pulses.  in_rumble
    defaults to 0 on Android so that build's behaviour is unchanged. */
 static cvar_t *in_rumble            = NULL;
@@ -715,6 +719,12 @@ static void IN_InitJoystick( void )
 	gamepad = NULL;
 	memset(&stick_state, '\0', sizeof (stick_state));
 	memset(&gamepadSentKey, '\0', sizeof (gamepadSentKey));
+	in_lastPadPoll = 0;	// poll immediately after (re)open
+
+	// EF2: SDL must not update every joystick on every event-pump pass. The
+	// engine polls explicitly through SDL_GameControllerUpdate/SDL_JoystickUpdate
+	// at in_padPollUsec, so the automatic pass is pure lock churn.
+	SDL_SetHint( SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0" );
 
 #ifdef __ANDROID__
 	/* Don't expose the phone's accelerometer/gyro as joystick 0 — otherwise
@@ -1145,6 +1155,20 @@ static void IN_JoyMove( void )
 	unsigned int hats = 0;
 	int total = 0;
 	int i = 0;
+
+	// EF2's pad-poll throttle: SDL's controller accessors take the joystick
+	// lock (and on Android walk the input device list) on every call, and the
+	// engine calls this once per pass. 1 kHz is above the pad's own report rate,
+	// so sampling less often loses nothing and removes that per-pass lock
+	// churn. 0 = the old once-per-pass behaviour (A/B).
+	if ( in_padPollUsec && in_padPollUsec->integer > 0 ) {
+		int now = Sys_Milliseconds();
+		int interval_ms = ( in_padPollUsec->integer + 999 ) / 1000;	// ceil, so 1..999us is still 1ms
+
+		if ( (unsigned int)( now - in_lastPadPoll ) < (unsigned int)interval_ms )
+			return;
+		in_lastPadPoll = now;
+	}
 
 	if (gamepad)
 	{
@@ -2351,6 +2375,9 @@ void IN_Init( void *windowData )
 	in_joystick = Cvar_Get( "in_joystick", "0", CVAR_ARCHIVE|CVAR_LATCH );
 #endif
 	in_joystickThreshold = Cvar_Get( "joy_threshold", "0.15", CVAR_ARCHIVE );
+	in_padPollUsec = Cvar_Get( "in_padPollUsec", "1000", 0 );
+	Cvar_SetDescription( in_padPollUsec, "Minimum microseconds between gamepad polls (default 1000). "
+		"0 restores the unthrottled once-per-frame poll." );
 #ifdef __ANDROID__
 	cl_touchLook = Cvar_Get( "cl_touchLook", "2.2", CVAR_ARCHIVE );  // touch look sensitivity
 	cl_crouchToggle = Cvar_Get( "cl_crouchToggle", "1", CVAR_ARCHIVE );  // touch CROUCH = tap-toggle (default on)

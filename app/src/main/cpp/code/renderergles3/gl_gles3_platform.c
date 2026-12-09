@@ -162,7 +162,15 @@ qboolean GL3_PlatformInit( glconfig_t *config )
 		return qfalse;
 	}
 
+#ifdef __ANDROID__
+	// EF2 forces vsync off on Android regardless of the archived cvar: a pending
+	// swap stalls every subsequent GL call on this driver class, buffer writes
+	// included. The frame cap (com_maxfps, default 60) is the pacing control.
+	SDL_GL_SetSwapInterval( 0 );
+	ri.Printf( PRINT_ALL, "GLES3: swap interval 0 (forced on Android; r_swapInterval ignored)\n" );
+#else
 	SDL_GL_SetSwapInterval( ri.Cvar_VariableIntegerValue( "r_swapInterval" ) ? 1 : 0 );
+#endif
 
 	// Resolve the whole GLES 3.2 entry-point set before anyone draws. The
 	// loader reports core entry points that the driver did not expose; that is

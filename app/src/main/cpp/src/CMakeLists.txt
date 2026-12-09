@@ -368,10 +368,16 @@ if(EF_PLATFORM STREQUAL "android")
 
   # The EF1 front end, unchanged -- minus the Vulkan backend implementation
   # files (this module provides the backend itself).
+  #
+  # vk_vbo.c IS compiled here: it is the static world-geometry builder (BSP
+  # surfaces tessellated once at map load), and it only calls the four backend
+  # hooks (vk_alloc_vbo, vk_tess_index, vk_bind_index_buffer, vk_draw_indexed)
+  # plus the VBO_* queue helpers it defines. gl3_backend.c implements those hooks
+  # in GL terms. It is a shipped option, not a default: r_vbo defaults to 0 for
+  # this backend until the device visual A/B in LAUNCH-TEST.md passes.
   set(RENDERER_GLES3_SHARED ${RENDERER_VK_SRC})
   list(REMOVE_ITEM RENDERER_GLES3_SHARED
     ${EF}/renderervk/vk.c
-    ${EF}/renderervk/vk_vbo.c
     ${EF}/renderervk/vk_flares.c)
 
   set(RENDERER_GLES3_SRC
@@ -398,9 +404,15 @@ if(EF_PLATFORM STREQUAL "android")
   # VKimp_* window slots. A module built without it would have a different
   # struct layout than the client that fills it. USE_GLES3_BACKEND selects the
   # module's own window/context seam inside the shared tr_init.c.
+  # USE_VBO compiles the shared static-world-geometry path (tr_surface.c /
+  # tr_shade.c / vk_vbo.c) into this module. It is a shipped option gated at
+  # runtime by r_vbo, which defaults to 0 for this backend until the device
+  # visual A/B passes; with 0 the front end tessellates per frame exactly as
+  # before and vk_vbo.c's builder returns before allocating.
   target_compile_definitions(renderer_gles3 PRIVATE
     ELITEFORCE
     USE_VULKAN
+    USE_VBO
     USE_RENDERER_DLOPEN
     USE_GLES3_BACKEND
     USE_FLEXIBLE_DISPLAY=1

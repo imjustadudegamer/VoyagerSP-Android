@@ -322,6 +322,10 @@ void vk_read_pixels( byte* buffer, uint32_t width, uint32_t height ); // screens
 qboolean vk_bloom( void );
 
 qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size );
+// Whether R_BuildWorldVBO may build the static arena. Vulkan answers from
+// r_vbo exactly as before; the GLES3 backend makes r_vbo opt-in per session
+// because the cvar is shared with Vulkan and Vulkan archives its own default 1.
+qboolean vk_static_vbo_enabled( void );
 void vk_update_mvp( const float *m );
 
 uint32_t vk_tess_index( uint32_t numIndexes, const void *src );

@@ -25,8 +25,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #ifndef USE_GLES3_BACKEND
 #define USE_VBO				// store static world geometry in VBO
-// (GLES module: the dynamic tessellation path is used; the static world VBO is
-// a Vulkan-side optimisation and vk_vbo.c is not part of that module.)
+// (The GLES module defines USE_VBO from src/CMakeLists.txt so the same static
+// path is compiled in; its r_vbo defaults to 0 and only the GLES backend's
+// hooks differ, so the module can A/B the arena on a device without a rebuild.)
 #endif
 #define USE_FOG_ONLY
 #define USE_FOG_COLLAPSE	// not compatible with legacy dlights

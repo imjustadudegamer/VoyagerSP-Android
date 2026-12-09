@@ -980,3 +980,72 @@ With `samples == 1` the MSAA renderbuffers are not allocated
 fill and the per-frame resolve disappear. Remaining GPU cost at 1080p: the world
 pass (textured, overdraw as authored), one full-screen gamma composite quad, no
 bloom (`r_bloom 0` default), no screenMap pass (retail SP has no `.shaderx`).
+
+## 5l. 1.3.16 — per-draw dedupe, static world arena, exact frame pacing
+
+The round that implements the top of `docs/EF2-PERF-STUDY.md`. The full
+per-item status, the estimates and the device matrix are in
+`docs/EF2-PERF-PLAN-STATUS.md`; this section is the renderer-side contract.
+
+### 1. Per-draw dedupe (EF2 `GL_State` / `GL_Bind` / `GLES3_UniformCached`)
+
+`r_glDedupe` (default 1) is the A/B switch; `r_glStats` (default 0) prints the
+once-per-second `[GL3:frame]`/`[GL3:dedupe]` rows. `GL3_SetState` hashes the
+state it is about to apply into a 64-bit key and skips on a match;
+`GL3_BindTextureUnit` caches the texture per unit; a 2048-slot direct-mapped
+uniform-value cache keyed `(program*31+location)` elides repeated
+`glUniform*` calls; and `vk_bind_pipeline` skips the per-pipeline constant block
+when the same pipeline is bound again (uniform state lives in the program
+object). The flare `color_mode` default is now set with its program current.
+
+Every function that writes GL state or texture bindings outside those caches
+invalidates them: `GL3_BeginTarget`, `GL3_ResolveMSAA`, `GL3_Begin2DPhase`,
+`GL3_RunBloom`, the flare test/render, `vk_clear_color`, `vk_clear_depth`,
+`vk_present_frame`, `vk_create_image`, `vk_upload_image_data` and `vk_shutdown`.
+A runtime `r_glDedupe` toggle also clears them. This is the property the device
+A/B depends on: a pixel difference between `r_glDedupe 0` and `1` is a missed
+invalidation, not a rendering change.
+
+### 2. Static world VBO is compiled in, off by default
+
+`renderervk/vk_vbo.c` is now part of the GLES3 target and `USE_VBO` is defined
+for it, so the front end's static-surface queue and `R_BuildWorldVBO` are the
+same code Vulkan uses. `gl3_backend.c` supplies the four hooks
+(`vk_alloc_vbo`, `vk_tess_index`, `vk_bind_index_buffer`, `vk_draw_indexed`),
+points attributes into the blob in `vk_bind_geometry`, suppresses the
+tessellation index upload in `vk_bind_index`, and calls `VBO_RenderIBOItems()`
+from `vk_draw_geometry`. `r_vbo` defaults to **0** for this module
+(`tr_init.c`, `USE_GLES3_BACKEND` branch); at 0 the builder returns before
+allocating and the streaming path is unchanged byte for byte. Because the cvar
+is shared with Vulkan (whose default is 1 and whose sessions archive it into the
+same config), `R_BuildWorldVBO` asks `vk_static_vbo_enabled()`: Vulkan answers
+from `r_vbo` as before, GLES3 only honours a value set after renderer init (the
+`modificationCount` baseline is captured once per process in
+`vk_create_pipelines`, after `R_Register`, and remembered in the engine cvar
+`r_vboSeen`). A console `/r_vbo 1` before a map load is the A/B and takes effect
+at that map load; an inherited value cannot silently enable the arena. The arena
+is the high-risk visual item: it ships off until the LAUNCH-TEST §2e A/B passes.
+
+### 3. Frame policy
+
+The shared engine frame wait is EF2's exact-microsecond shape (µs budget from
+`com_maxfps`, one `Sys_SleepUsec` for the remainder minus a 1 ms spin, 200 µs
+event pump, `Com_EventLoopAt` so the pump costs no clock read), `Sys_Milliseconds`
+reads `CLOCK_MONOTONIC`, the pad poll is throttled by `in_padPollUsec`
+(default 1000) with `SDL_HINT_AUTO_UPDATE_JOYSTICKS "0"`, and Android forces
+`SDL_GL_SetSwapInterval(0)`. `com_frameWait 0` restores the old whole-ms loop.
+The dedicated-server wait keeps the EF1 shape verbatim.
+
+### 4. Store policy
+
+The persistent-mapped arm now packs each attribute straight into the mapping
+(one memcpy, no staging pass); the orphan/sub-data arm keeps the staging image
+and one send. The ceiling is 16 MiB per store (3 × 16 MiB worst case), growth is
+twice the measured peak, and `geometry store low` reports use, the rejected
+draw, a session fallback count and the new target.
+
+### 5. What to read first on the device
+
+`r_glStats 1`, then the `[GL3:dedupe]` skip ratios; the `GLES3: geometry stores`
+arm line; `GLES3: static world VBO …` only if `r_vbo 1`; and the absence of
+`program built after the prewarm sweep`. LAUNCH-TEST §2e has the pass criteria.
