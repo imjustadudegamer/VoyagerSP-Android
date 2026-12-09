@@ -7,8 +7,10 @@
 *.o
 *.a
 build64/
-# Platform build trees: build-linux/ (EF_PLATFORM=linux), build-ndk-check/ (Android)
-build-*/
+# Platform build trees (explicit: "build-*/" also matched SDL/build-scripts/)
+/app/src/main/cpp/build-*/
+/app/src/main/cpp/efgame/build-*/
+/build-*/
 efsp_obb_backup/
 
 # Local config

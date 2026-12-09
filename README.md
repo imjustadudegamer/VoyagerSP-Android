@@ -125,29 +125,28 @@ source, and the prebuilt SPIR-V). No game data is required to build — only to 
 Prerequisites:
 
 - Android SDK
-- NDK `25.1.8937393`
+- NDK `29.0.14206865`
 - CMake `3.31.5`
 - JDK 21
 
 Point Gradle at your SDK with a `local.properties` file:
 
 ```sh
-echo "sdk.dir=/path/to/Android/sdk" > EFAndroid-SP/local.properties
+echo "sdk.dir=/path/to/Android/sdk" > local.properties
 ```
 
 Build the native game/UI module, copy it into the app, then build the APK:
 
 ```sh
-cmake --build efgame/build64 --target efgame efui      # arm64  (efgame/build for armv7)
-cp efgame/build64/lib*.so EFAndroid-SP/app/libs/arm64-v8a/
+cmake --build app/src/main/cpp/efgame/build64 --target efgame efui   # arm64 (build for armv7)
+cp app/src/main/cpp/efgame/build64/lib*.so app/libs/arm64-v8a/
 
-cd EFAndroid-SP
 ./gradlew :app:assembleDebug    # output: app/build/outputs/apk/debug/app-debug.apk
 ```
 
 The APK is universal (`armeabi-v7a` + `arm64-v8a`). Engine sources compiled into the APK
-live in `EFAndroid-SP/app/jni/efcode/` (lilium-voyager plus the Android/Vulkan port
-layer); the single-player game/UI module lives in `efgame/`.
+live in `app/src/main/cpp/code/` (lilium-voyager plus the Android/Vulkan port
+layer); the single-player game/UI module lives in `app/src/main/cpp/efgame/`.
 
 ### Linux
 
@@ -156,17 +155,17 @@ otherwise). On Linux the build links the *system* SDL2, Vulkan and FFmpeg instea
 vendored copies, and produces a normal executable instead of `libmain.so`:
 
 ```sh
-# engine + client -> EFAndroid-SP/app/jni/build-linux/Release/voyagersp
-cmake -S EFAndroid-SP/app/jni -B EFAndroid-SP/app/jni/build-linux -G Ninja \
+# engine + client -> app/src/main/cpp/build-linux/Release/voyagersp
+cmake -S app/src/main/cpp -B app/src/main/cpp/build-linux -G Ninja \
       -DEF_PLATFORM=linux -DCMAKE_BUILD_TYPE=Release
-cmake --build EFAndroid-SP/app/jni/build-linux -j"$(nproc)"
+cmake --build app/src/main/cpp/build-linux -j"$(nproc)"
 
 # game/UI modules -> Release/libefgame.so, Release/libefui.so (dlopened at runtime)
-cmake -S efgame -B efgame/build-linux -G Ninja -DEF_PLATFORM=linux -DCMAKE_BUILD_TYPE=Release
-cmake --build efgame/build-linux -j"$(nproc)"
-cp efgame/build-linux/Release/lib*.so EFAndroid-SP/app/jni/build-linux/Release/
+cmake -S app/src/main/cpp/efgame -B app/src/main/cpp/efgame/build-linux -G Ninja -DEF_PLATFORM=linux -DCMAKE_BUILD_TYPE=Release
+cmake --build app/src/main/cpp/efgame/build-linux -j"$(nproc)"
+cp app/src/main/cpp/efgame/build-linux/Release/lib*.so app/src/main/cpp/build-linux/Release/
 
-./scripts/play_voyagersp.sh          # or run Release/voyagersp directly
+./tools/play_voyagersp.sh          # or run Release/voyagersp directly
 ```
 
 Host packages: `cmake`, `ninja`, `libsdl2-dev`, `libvulkan-dev`, `libavformat-dev`,
@@ -174,7 +173,7 @@ Host packages: `cmake`, `ninja`, `libsdl2-dev`, `libvulkan-dev`, `libavformat-de
 unprivileged Ubuntu 22.04 rootfs so the glibc floor stays at 2.35:
 
 ```sh
-cd packaging/appimage
+cd app/appimage
 ./setup-buildbox.sh        # once: rootfs + pinned tools, no sudo
 ./build-appimage.sh        # dist/VoyagerSP-<version>-x86_64.AppImage
 ```
