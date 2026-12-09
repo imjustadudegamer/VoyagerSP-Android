@@ -17,8 +17,11 @@ No game data is included. You need your own copy of the retail game
 
 ## Features
 
-- Vulkan renderer (Quake3e renderervk, adapted to the Elite Force engine) — this is the
-  only renderer; the old OpenGL ES path has been removed.
+- Vulkan renderer (Quake3e renderervk, adapted to the Elite Force engine).
+- **OpenGL ES 3.2 renderer** (new in 1.3.0), selectable in Video Options → Renderer
+  (or `setrenderer gles3`). Vulkan stays the default; use the ES renderer on devices
+  where Vulkan is broken or unstable (several older NVIDIA/Tegra parts, some Mali
+  drivers). Switching takes effect on the next launch.
 - Native single-player game module (`libefgame` / `libefui`) built from Raven's Elite
   Force SP source for both `armeabi-v7a` and `arm64-v8a`. A width-explicit savegame
   transcoder keeps saves compatible across the 32-bit and 64-bit builds.
@@ -42,8 +45,9 @@ No game data is included. You need your own copy of the retail game
 
 ## Requirements
 
-- Android 7.0+ (API 24) with Vulkan support — the APK declares Vulkan as a required
-  feature.
+- Android 7.0+ (API 24) with Vulkan **or** OpenGL ES 3.2 support. Vulkan is preferred
+  but not required: the APK installs on ES-only devices and the ES 3.2 renderer can
+  be selected in Video Options → Renderer.
 - An ARM device. The APK is universal (`armeabi-v7a` + `arm64-v8a`).
 - Retail Elite Force data: `pak0.pk3` (~541 MB) plus the patch paks `pak1.pk3`–`pak3.pk3`
   from `BaseEF/` of a PC installation, **and** a genuine `efgamex86.dll` from the game's

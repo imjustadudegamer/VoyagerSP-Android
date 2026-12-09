@@ -25,7 +25,13 @@ extern char g_spSaveComment[128];
 
 // Com_Printf/Com_Error come via the C shim (SP headers declare them C++-linkage).
 extern "C" { void (*SP_ComPrintf(void))(const char*,...); void SP_ComError(int,const char*,...); }
+#if defined(NDEBUG)
+// Release: no bridge logging (keeps the shipped log clean). Errors still
+// surface through the engine's own error path.
+static void blog( const char *fmt, ... ){ (void)fmt; }
+#else
 static void blog( const char *fmt, ... ){ va_list a; va_start(a,fmt); SP_LogLineV(SP_LOG_INFO,"EFSP",fmt,a); va_end(a); }
+#endif
 
 // ---- lilium engine services (resolved at link against the engine objects) ----
 extern "C" {

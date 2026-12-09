@@ -18,7 +18,11 @@
 #include <stdarg.h>
 #include "sp_log.h"          // logcat on Android, stderr on Linux
 
+#if defined(NDEBUG)
+static void ulog(const char* fmt, ...){ (void)fmt; }
+#else
 static void ulog(const char* fmt, ...){ va_list a; va_start(a,fmt); SP_LogLineV(SP_LOG_INFO,"ui",fmt,a); va_end(a); }
+#endif
 
 // Com_Printf/Com_Error/Q_strncpyz are declared C++-linkage by q_shared.h here, so reference
 // them via the C-linkage shim (sp_clink.c) / a local copy instead of the mangled symbols.

@@ -538,18 +538,18 @@ static void GL3_LogGLInfo( void )
 	const char *version = qglGetString ? (const char *)qglGetString( GL_VERSION ) : NULL;
 	const char *ext = qglGetString ? (const char *)qglGetString( GL_EXTENSIONS ) : NULL;
 
-	ri.Printf( PRINT_ALL, "GLES3: vendor   : %s\n", vendor ? vendor : "(null)" );
-	ri.Printf( PRINT_ALL, "GLES3: renderer : %s\n", renderer ? renderer : "(null)" );
-	ri.Printf( PRINT_ALL, "GLES3: version  : %s (ES %d.%d)\n",
+	ri.Printf( PRINT_DEVELOPER, "GLES3: vendor   : %s\n", vendor ? vendor : "(null)" );
+	ri.Printf( PRINT_DEVELOPER, "GLES3: renderer : %s\n", renderer ? renderer : "(null)" );
+	ri.Printf( PRINT_DEVELOPER, "GLES3: version  : %s (ES %d.%d)\n",
 		version ? version : "(null)", qglesMajorVersion, qglesMinorVersion );
-	ri.Printf( PRINT_ALL, "GLES3: config   : %dx%d depth=%d stencil=%d multisample=%d (samples=%d) fbo=%d\n",
+	ri.Printf( PRINT_DEVELOPER, "GLES3: config   : %dx%d depth=%d stencil=%d multisample=%d (samples=%d) fbo=%d\n",
 		gl3_width, gl3_height, glConfig.depthBits, glConfig.stencilBits,
 		r_ext_multisample ? r_ext_multisample->integer : 0, gl3_samples,
 		r_fbo ? r_fbo->integer : 1 );
 	if ( ext ) {
 		char buf[512];
 		Q_strncpyz( buf, ext, sizeof( buf ) );
-		ri.Printf( PRINT_ALL, "GLES3: extensions: %s%s\n", buf,
+		ri.Printf( PRINT_DEVELOPER, "GLES3: extensions: %s%s\n", buf,
 			strlen( ext ) >= sizeof( buf ) - 1 ? " ..." : "" );
 	}
 }
@@ -689,7 +689,7 @@ static void GL3_CacheLoad( void )
 	     fread( &ubo, sizeof( ubo ), 1, f ) != 1 || ubo != (uint32_t)sizeof( vkUniform_t ) ||
 	     fread( &count, sizeof( count ), 1, f ) != 1 || count < 0 || count > GL3_MAX_CACHE_ENTRIES ) {
 		fclose( f );
-		ri.Printf( PRINT_ALL, "GLES3: program cache ignored (stamp/format mismatch)\n" );
+		ri.Printf( PRINT_DEVELOPER, "GLES3: program cache ignored (stamp/format mismatch)\n" );
 		return;
 	}
 
@@ -711,7 +711,7 @@ static void GL3_CacheLoad( void )
 		gl3_cache_entries[gl3_cache_count++] = e;
 	}
 	fclose( f );
-	ri.Printf( PRINT_ALL, "GLES3: program cache loaded (%d entries) from %s\n", gl3_cache_count, path );
+	ri.Printf( PRINT_DEVELOPER, "GLES3: program cache loaded (%d entries) from %s\n", gl3_cache_count, path );
 }
 
 static void GL3_CacheSave( void )
@@ -1938,7 +1938,7 @@ static int GL3_ChooseSamples( void )
 	if ( requested > maxSamples )
 		requested = maxSamples;
 
-	ri.Printf( PRINT_ALL, "GLES3: MSAA on, %d samples (explicit r_ext_multisample %d)\n",
+	ri.Printf( PRINT_DEVELOPER, "GLES3: MSAA on, %d samples (explicit r_ext_multisample %d)\n",
 		requested, r_ext_multisample->integer );
 
 	return requested;
@@ -2024,7 +2024,7 @@ static void GL3_LogTarget( const char *name, GLuint fbo, GLuint color, GLuint de
 	qglBindFramebuffer( GL_FRAMEBUFFER, 0 );
 
 	if ( status == GL_FRAMEBUFFER_COMPLETE )
-		ri.Printf( PRINT_ALL, "GLES3: target %-9s : complete (%dx%d, colour=%u depth=%u)\n",
+		ri.Printf( PRINT_DEVELOPER, "GLES3: target %-9s : complete (%dx%d, colour=%u depth=%u)\n",
 			name, w, h, color, depth );
 	else
 		ri.Printf( PRINT_WARNING,
@@ -2558,7 +2558,7 @@ void vk_initialize( void )
 		// and a VAO/FBO migration scheme. The default configuration ships
 		// r_smp 0, so forcing it here changes nothing for normal use and keeps
 		// the renderer honest instead of racing the context.
-		ri.Printf( PRINT_ALL, "GLES3: r_smp is not supported by this backend (single GL context); forcing r_smp 0\n" );
+		ri.Printf( PRINT_DEVELOPER, "GLES3: r_smp is not supported by this backend (single GL context); forcing r_smp 0\n" );
 		ri.Cvar_Set( "r_smp", "0" );
 	}
 
@@ -2629,7 +2629,7 @@ void vk_initialize( void )
 			: (uint32_t)( SHADER_MAX_INDEXES * (int)sizeof( glIndex_t ) );
 		qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
 
-		ri.Printf( PRINT_ALL, "GLES3: vertex stream %u bytes (%d requested, %u KB), "
+		ri.Printf( PRINT_DEVELOPER, "GLES3: vertex stream %u bytes (%d requested, %u KB), "
 			"index stream %u bytes\n",
 			gl3_vbo_size, (int)GL3_STREAM_SIZE, gl3_vbo_size / 1024, gl3_ibo_size );
 	}
@@ -2705,7 +2705,7 @@ void vk_initialize( void )
 		}
 
 		if ( gl3_store_enabled ) {
-			ri.Printf( PRINT_ALL, "GLES3: geometry stores: %d x %u KB, %s (uniform align %u)%s%s\n",
+			ri.Printf( PRINT_DEVELOPER, "GLES3: geometry stores: %d x %u KB, %s (uniform align %u)%s%s\n",
 				GL3_STORE_COUNT, gl3_store[0].size / 1024,
 				gl3_store[0].mapped ? "persistent-mapped (GL_EXT_buffer_storage)"
 					: "per-frame orphan + append-only sub-data",
@@ -2713,7 +2713,7 @@ void vk_initialize( void )
 				( !gl3_store[0].mapped && gl3_store_arm_reason ) ? "; reason: " : "",
 				( !gl3_store[0].mapped && gl3_store_arm_reason ) ? gl3_store_arm_reason : "" );
 		} else {
-			ri.Printf( PRINT_ALL, "GLES3: geometry stores disabled (%s); one "
+			ri.Printf( PRINT_DEVELOPER, "GLES3: geometry stores disabled (%s); one "
 				"glBufferSubData per draw\n", gl3_store_arm_reason ? gl3_store_arm_reason
 					: "store creation failed" );
 		}
@@ -2750,7 +2750,7 @@ void vk_initialize( void )
 	gl3_backend_ok = qtrue;
 
 	GL3_LogGLInfo();
-	ri.Printf( PRINT_ALL, "GLES3: backend initialized (%dx%d, %s, programs=%d)\n",
+	ri.Printf( PRINT_DEVELOPER, "GLES3: backend initialized (%dx%d, %s, programs=%d)\n",
 		gl3_width, gl3_height, gl3_gamma_program ? "gamma pass on" : "no gamma pass",
 		gl3_program_count );
 }
@@ -3196,7 +3196,7 @@ void vk_prewarm_pipelines( void )
 	gl3_prewarm_done = qtrue;
 	before = gl3_program_count - before;
 	if ( before ) {
-		ri.Printf( PRINT_ALL, "GLES3: prewarmed %d programs (%d total) in %i msec%s\n",
+		ri.Printf( PRINT_DEVELOPER, "GLES3: prewarmed %d programs (%d total) in %i msec%s\n",
 			before, gl3_program_count, ri.Milliseconds() - t0,
 			gl3_late_programs ? " (late programs seen)" : "" );
 	}
@@ -4938,7 +4938,7 @@ qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 	gl3_world_vbo_size = (uint32_t)vbo_size;
 	vk.vbo.vertex_buffer = (VkBuffer)(uintptr_t)gl3_world_vbo;
 
-	ri.Printf( PRINT_ALL, "GLES3: static world VBO %u KB uploaded (r_vbo 1)\n",
+	ri.Printf( PRINT_DEVELOPER, "GLES3: static world VBO %u KB uploaded (r_vbo 1)\n",
 		gl3_world_vbo_size / 1024 );
 	return qtrue;
 }
