@@ -170,6 +170,7 @@ static qboolean			gl3_store_persistent;	// GL_EXT_buffer_storage mapped
 static uint32_t			gl3_store_want;			// largest per-frame need seen (stores grow to it)
 static uint32_t			gl3_uniform_align = 256;	// GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
 static qboolean			gl3_store_overflow_reported;
+static const char		*gl3_store_arm_reason;	// why the persistent arm is not in use
 static cvar_t			*r_tessMap;
 
 // The buffer holding this draw's data and its offset inside it. Set by the
@@ -1605,30 +1606,28 @@ static void GL3_DestroyTarget( GLuint *fbo, GLuint *color, GLuint *depth )
 
 // MSAA selection.
 //
-// GLES 3.2 multisampled renderbuffers are core and both Mali and Adreno handle
-// them, so the *correctness* reason for the Vulkan module's Mali/PowerVR gate
-// (a Vulkan swapchain/queue device-loss defect) does not apply here. The *cost*
-// reason does: these parts are tile-based, and the backend renders the whole
-// scene at 4x and then resolves the full colour attachment once per frame. On
-// the Pixel 8 (Mali-G715, 2400x1080) `r_ext_multisample 4` -- which the port's
-// android defaults carry, written for a Vulkan build where the gate kept it off
-// -- measured as a large frame-time regression, so a tiler is capped to 1
-// sample unless `r_ext_multisample` is explicitly raised above the port default
-// (4), i.e. a user who wants it can still ask for 8/16 and get it.
+// GLES 3.2 multisampled renderbuffers are core and every mobile driver handles
+// them, so the *correctness* reason for the Vulkan module's Mali/PowerVR gate (a
+// Vulkan swapchain/queue device-loss defect) does not apply here. The *cost*
+// reason applies to every mobile part: this backend renders the whole scene at
+// N samples and then resolves the full colour (and depth) attachment every
+// frame.
 //
-// This is deliberately the same observable behaviour as Vulkan on those devices
-// (Vulkan disables MSAA there for its own reason), so "the same scene under
-// vulkan" stays a valid reference.
-#define GL3_TILER_MSAA_CEILING 4
+// The port ships `r_ext_multisample 4` in android_defaults.cfg -- a Vulkan-era
+// default that on Vulkan only ever took effect on devices its gate did not
+// cover. Inheriting it silently made GLES3 run 4x at 1080p+: on the Thor
+// (Adreno 740) KGSL measured ~87% busy with the frame locked at 60 fps.
+//
+// Policy: a request at or below the port default is treated as "no explicit
+// MSAA request" and runs at 1 sample (no MSAA target, no resolve, no extra
+// bandwidth). Raising r_ext_multisample ABOVE the port default is a deliberate
+// opt-in and is honoured, capped by GL_MAX_SAMPLES. One log line states which
+// happened, and why.
+#define GL3_MSAA_PORT_DEFAULT 4
 
 static qboolean GL3_StoreIsMapped( void )
 {
 	return ( gl3_store_frame && gl3_store_frame->mapped ) ? qtrue : qfalse;
-}
-
-static qboolean GL3_IsTileBased( const char *renderer )
-{
-	return ( renderer && ( Q_stristr( renderer, "Mali" ) || Q_stristr( renderer, "PowerVR" ) ) ) ? qtrue : qfalse;
 }
 
 // Only called from vk_initialize(), i.e. once per renderer init/restart.
@@ -1645,16 +1644,20 @@ static int GL3_ChooseSamples( void )
 	if ( maxSamples < 2 )
 		return 1;
 
-	if ( GL3_IsTileBased( renderer ) && requested <= GL3_TILER_MSAA_CEILING ) {
+	if ( requested <= GL3_MSAA_PORT_DEFAULT ) {
 		ri.Printf( PRINT_ALL,
-			"GLES3: MSAA capped to 1 sample on %s (tile-based GPU: full-scene 4x plus a "
-			"per-frame full-resolve is not worth the bandwidth here; raise "
-			"r_ext_multisample above %d to force it)\n", renderer, GL3_TILER_MSAA_CEILING );
+			"GLES3: MSAA off on %s: r_ext_multisample %d is the port default, not an explicit "
+			"request (a %dx full-scene fill plus a per-frame resolve is not worth the bandwidth "
+			"on a mobile GPU; set r_ext_multisample above %d to force it)\n",
+			renderer, requested, requested, GL3_MSAA_PORT_DEFAULT );
 		return 1;
 	}
 
 	if ( requested > maxSamples )
 		requested = maxSamples;
+
+	ri.Printf( PRINT_ALL, "GLES3: MSAA on, %d samples (explicit r_ext_multisample %d)\n",
+		requested, r_ext_multisample->integer );
 
 	return requested;
 }
@@ -2025,7 +2028,7 @@ static void GL3_StoreRelease( gl3_store_t *s )
 static void GL3_StoreCreate( gl3_store_t *s, uint32_t bytes )
 {
 	GLint got = 0;
-	GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+	GLbitfield access = GL_MAP_WRITE_BIT;
 
 	qglGenBuffers( 1, &s->buffer );
 	if ( !s->buffer )
@@ -2046,6 +2049,7 @@ static void GL3_StoreCreate( gl3_store_t *s, uint32_t bytes )
 			qglDeleteBuffers( 1, &s->buffer );
 			s->buffer = 0;
 			gl3_store_persistent = qfalse;
+			gl3_store_arm_reason = "driver refused a persistent coherent mapping";
 			qglGenBuffers( 1, &s->buffer );
 			if ( !s->buffer )
 				return;
@@ -2326,9 +2330,21 @@ void vk_initialize( void )
 		if ( align > 0 )
 			gl3_uniform_align = (uint32_t)align;
 
+		// Probe with the loader's ES 3 enumeration, NOT glConfig.extensions_string:
+		// that string comes from glGetString(GL_EXTENSIONS), which an ES 3.x
+		// context may return NULL for -- Adreno does, which made every extension
+		// look absent and put the Adreno 740 on the fallback arm while Mali took
+		// the persistent one. QGL_GLES3_HasExtension() uses
+		// GL_NUM_EXTENSIONS/glGetStringi, the ES 3 way, on every driver.
 		gl3_store_persistent = qfalse;
-		if ( r_tessMap->integer && qglBufferStorageEXT &&
-		     strstr( glConfig.extensions_string, "GL_EXT_buffer_storage" ) ) {
+		gl3_store_arm_reason = NULL;
+		if ( !r_tessMap->integer ) {
+			gl3_store_arm_reason = "r_tessMap 0";
+		} else if ( !qglBufferStorageEXT ) {
+			gl3_store_arm_reason = "glBufferStorageEXT not resolved";
+		} else if ( !QGL_GLES3_HasExtension( "GL_EXT_buffer_storage" ) ) {
+			gl3_store_arm_reason = "GL_EXT_buffer_storage not advertised";
+		} else {
 			gl3_store_persistent = qtrue;
 		}
 		gl3_store_enabled = r_tessMap->integer ? qtrue : qfalse;
@@ -2344,15 +2360,17 @@ void vk_initialize( void )
 		}
 
 		if ( gl3_store_enabled ) {
-			ri.Printf( PRINT_ALL, "GLES3: geometry stores: %d x %u KB, %s (uniform align %u)\n",
+			ri.Printf( PRINT_ALL, "GLES3: geometry stores: %d x %u KB, %s (uniform align %u)%s%s\n",
 				GL3_STORE_COUNT, gl3_store[0].size / 1024,
-				gl3_store_persistent ? "persistent-mapped (GL_EXT_buffer_storage)"
+				gl3_store[0].mapped ? "persistent-mapped (GL_EXT_buffer_storage)"
 					: "per-frame orphan + append-only sub-data",
-				gl3_uniform_align );
+				gl3_uniform_align,
+				( !gl3_store[0].mapped && gl3_store_arm_reason ) ? "; reason: " : "",
+				( !gl3_store[0].mapped && gl3_store_arm_reason ) ? gl3_store_arm_reason : "" );
 		} else {
 			ri.Printf( PRINT_ALL, "GLES3: geometry stores disabled (%s); one "
-				"glBufferSubData per draw\n", r_tessMap->integer ? "store creation failed"
-					: "r_tessMap 0" );
+				"glBufferSubData per draw\n", gl3_store_arm_reason ? gl3_store_arm_reason
+					: "store creation failed" );
 		}
 	}
 	qglBindVertexArray( 0 );
