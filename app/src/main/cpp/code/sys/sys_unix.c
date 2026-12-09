@@ -208,24 +208,65 @@ unsigned long sys_timeBase = 0;
 /* current time in ms, using sys_timeBase as origin
    NOTE: sys_timeBase*1000 + curtime -> ms since the Epoch
      0x7fffffff ms - ~24 days
-   although timeval:tv_usec is an int, I'm not sure wether it is actually used as an unsigned int
-     (which would affect the wrap period) */
+   The clock is CLOCK_MONOTONIC: every caller takes deltas, so the epoch is
+   irrelevant, and EF2 measured the realtime vDSO path at ~1.9% of app CPU
+   (`__kernel_gettimeofday`) against 0.27% for the monotonic path. */
 int curtime;
 int Sys_Milliseconds (void)
 {
-	struct timeval tp;
+	struct timespec tp;
 
-	gettimeofday(&tp, NULL);
+	clock_gettime(CLOCK_MONOTONIC, &tp);
 
 	if (!sys_timeBase)
 	{
-		sys_timeBase = tp.tv_sec;
-		return tp.tv_usec/1000;
+		sys_timeBase = (unsigned long)tp.tv_sec;
+		return (int)(tp.tv_nsec / 1000000);
 	}
 
-	curtime = (tp.tv_sec - sys_timeBase)*1000 + tp.tv_usec/1000;
+	curtime = (int)(((int64_t)tp.tv_sec - (int64_t)sys_timeBase) * 1000 + tp.tv_nsec / 1000000);
 
 	return curtime;
+}
+
+/*
+==================
+Sys_MillisecondsFromUsec
+
+Maps a CLOCK_MONOTONIC microsecond sample (Com_PaceUsec) into the same
+millisecond timeline Sys_Milliseconds() reports, so the 5 kHz frame-wait pump
+can stamp its empty events without a second clock read.
+==================
+*/
+int Sys_MillisecondsFromUsec( int64_t usec )
+{
+	if ( !sys_timeBase ) {
+		/* the first Sys_Milliseconds call returns the nanosecond field alone */
+		return (int)( ( usec % 1000000 ) / 1000 );
+	}
+
+	return (int)( usec / 1000 - (int64_t)sys_timeBase * 1000 );
+}
+
+/*
+==================
+Sys_SleepUsec
+
+Sleep for an exact number of microseconds. The frame wait hands the whole
+sub-millisecond remainder to the OS here; nanosleep rounds the way the old
+whole-millisecond NET_Sleep could not, so a 60 Hz budget really is 16667us.
+==================
+*/
+void Sys_SleepUsec( int usec )
+{
+	struct timespec ts;
+
+	if ( usec <= 0 )
+		return;
+
+	ts.tv_sec = usec / 1000000;
+	ts.tv_nsec = (long)( usec % 1000000 ) * 1000L;
+	nanosleep( &ts, NULL );
 }
 
 /*

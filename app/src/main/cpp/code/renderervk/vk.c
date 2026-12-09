@@ -2952,6 +2952,12 @@ void vk_release_vbo( void )
 }
 
 
+qboolean vk_static_vbo_enabled( void )
+{
+	return ( r_vbo && r_vbo->integer ) ? qtrue : qfalse;
+}
+
+
 qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 {
 	VkMemoryRequirements vb_mem_reqs;

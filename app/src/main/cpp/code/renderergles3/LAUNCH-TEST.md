@@ -213,6 +213,62 @@ GLES3: MSAA on, N samples (explicit r_ext_multisample N)
 drop sharply (the 4x fill and the ~50 MB/frame resolve are gone). To see MSAA
 deliberately: `r_ext_multisample 8; vid_restart`.
 
+## 2e. 1.3.16 acceptance — dedupe, static VBO, pacing
+
+This round implements the top of `docs/EF2-PERF-STUDY.md`; the full matrix is in
+`docs/EF2-PERF-PLAN-STATUS.md` §5. Turn the counters on for the A/B and off
+afterwards (`/r_glStats 1`, default 0):
+
+```
+[GL3:frame] t=1000ms frames=60 draws=... indexed=... verts=... indexes=...
+            attr=... sends=... bytes=... store=used/size peak=... fallbacks=...
+[GL3:dedupe] state=I/S tex=I/S unif=I/S prog=I/S ubo=N late=N
+```
+
+**1. Dedupe (`r_glDedupe 0/1`).** Same scene and camera. Pass: combined skip
+ratio > 60 %, `libGLESv2_adreno` share and thread `stime` down at equal frame
+time, pixels equal between arms. A pixel difference only with dedupe on is a
+missed invalidation (the direct-writer list is AUDIT §5l.1).
+
+**2. Static world VBO (`r_vbo`; set it **after** the renderer is up, then
+`vid_restart` or load the save).** The GLES3 default is **0**, and the backend
+only honours an `r_vbo` set after renderer init (`vk_static_vbo_enabled`, with
+the process baseline captured in `vk_create_pipelines`). A `1` inherited from a
+Vulkan session's archived config is ignored, a `+set r_vbo 1` on the command
+line is also treated as inherited, and a GLES3 session never rewrites Vulkan's
+value. With a console `r_vbo 1` the log adds
+`GLES3: static world VBO N KB uploaded (r_vbo 1)` and
+`...found N VBO surfaces (X vertexes, Y indexes)`; `[GL3:frame]` should show
+fewer vertex sends/draws. Pass (all four): the world is visible, lit and
+textured on a lightmapped room, a two-stage additive detail surface, a skybox, a
+fogged room, a stencil-shadow caster and a transparent surface; a screenshot A/B
+at a static view is equal; a 10 s framebuffer hash is equal; vertex bytes and
+draw count fall. Anything wrong: `/r_vbo 0; vid_restart` and report the surface
+type. This is the one item shipped off because EF2 has two visual precedents
+(fully-lit BSP, lost world textures).
+
+**3. Pacing (`com_frameWait 0/1`, `in_padPollUsec 0/1000`).** Pass: a 1 s window
+at `com_maxfps 60` reports `frames≈60` with no drift; per-thread CPU lower with
+the new wait; pad movement/fire/menu unchanged and touch unaffected. The
+Android log now says `GLES3: swap interval 0 (forced on Android; r_swapInterval
+ignored)` — that is expected.
+
+**4. Store (`r_tessMap 0/1`).** Pass: the init line is the persistent-mapped
+arm on the Adreno 740, **no** `GLES3: geometry store low` after the first two
+frames, `fallbacks=0`, and the simpleperf kernel allocator rows collapse vs
+`r_tessMap 0`. A repeating `store low` row names the size and the new growth
+target — report it, do not hand-raise the cap on the device.
+
+**5. Prewarm.** Pass: `GLES3: prewarmed N programs (M total) in T msec` at the
+loading screen and **no** `GLES3: program built after the prewarm sweep: ...
+(late link)` afterwards, including the first flare and, when `r_bloom 1`, the
+first bloom; `late=0` in the dedupe row. The flare and bloom programs are now
+built by the sweep.
+
+`r_glStats`, `r_glDedupe`, `com_frameWait`, `com_frameWaitMargin` and
+`in_padPollUsec` are not archived, so an A/B value never outlives the session
+that set it.
+
 ## 3. Likely failure signatures
 
 | Log / symptom | Meaning | Where to look |

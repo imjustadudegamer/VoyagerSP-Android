@@ -4,6 +4,13 @@ Study of how the Elite Force II Android port (`EF2_Android_WIP`) removed its
 per-frame CPU cost, and what of that record applies to the Voyager Elite Force
 single-player GLES3 port (the **SP port**).
 
+> **Implementation status:** the top of this plan (items 1–5 and 8) is
+> implemented on branch `agent/perf-plan`. Per-item status, estimates and the
+> device verification matrix are in
+> [`EF2-PERF-PLAN-STATUS.md`](EF2-PERF-PLAN-STATUS.md); the renderer-side
+> contract is `renderergles3/AUDIT.md` §5l and `renderergles3/LAUNCH-TEST.md`
+> §2e.
+
 | item | value |
 |---|---|
 | EF2 tree read | `/home/adam/Desktop/PORTS/EF2_Android_WIP`, HEAD `1ff4baf` (2026-11-19) |

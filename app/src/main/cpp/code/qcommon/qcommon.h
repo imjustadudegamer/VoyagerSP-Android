@@ -870,6 +870,9 @@ typedef struct {
 
 void		Com_QueueEvent( int time, sysEventType_t type, int value, int value2, int ptrLength, void *ptr );
 int			Com_EventLoop( void );
+// Same pump with the caller's monotonic timestamp: the frame wait already read
+// the pace clock, so the empty-event stamp costs no second clock read.
+int			Com_EventLoopAt( int nowMs );
 sysEvent_t	Com_GetSystemEvent( void );
 
 char		*CopyString( const char *in );
@@ -1161,6 +1164,11 @@ void	Sys_Print( const char *msg );
 // Sys_Milliseconds should only be used for profiling purposes,
 // any game related timing information should come from event timestamps
 int		Sys_Milliseconds (void);
+
+// Exact sub-millisecond sleep and the conversion of a CLOCK_MONOTONIC usec
+// sample into the Sys_Milliseconds() timeline (the frame budget's two helpers).
+void	Sys_SleepUsec( int usec );
+int		Sys_MillisecondsFromUsec( int64_t usec );
 
 qboolean Sys_RandomBytes( byte *string, int len );
 

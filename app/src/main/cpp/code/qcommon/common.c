@@ -71,6 +71,10 @@ cvar_t	*com_timescale;
 cvar_t	*com_fixedtime;
 cvar_t	*com_journal;
 cvar_t	*com_maxfps;
+// PORT-ONLY frame-wait policy: on by default, not archived so an experiment
+// (or `com_frameWait 0`) never outlives the session that set it.
+static cvar_t	*com_frameWait;
+static cvar_t	*com_frameWaitMargin;
 cvar_t	*com_altivec;
 cvar_t	*com_timedemo;
 cvar_t	*com_sv_running;
@@ -2032,7 +2036,7 @@ Com_GetSystemEvent
 
 ================
 */
-sysEvent_t Com_GetSystemEvent( void )
+static sysEvent_t Com_GetSystemEventAt( int nowMs )
 {
 	sysEvent_t  ev;
 	char        *s;
@@ -2066,9 +2070,14 @@ sysEvent_t Com_GetSystemEvent( void )
 
 	// create an empty event to return
 	memset( &ev, 0, sizeof( ev ) );
-	ev.evTime = Sys_Milliseconds();
+	ev.evTime = nowMs;
 
 	return ev;
+}
+
+sysEvent_t Com_GetSystemEvent( void )
+{
+	return Com_GetSystemEventAt( Sys_Milliseconds() );
 }
 
 /*
@@ -2076,7 +2085,7 @@ sysEvent_t Com_GetSystemEvent( void )
 Com_GetRealEvent
 =================
 */
-sysEvent_t	Com_GetRealEvent( void ) {
+static sysEvent_t	Com_GetRealEventAt( int nowMs ) {
 	int			r;
 	sysEvent_t	ev;
 
@@ -2094,7 +2103,7 @@ sysEvent_t	Com_GetRealEvent( void ) {
 			}
 		}
 	} else {
-		ev = Com_GetSystemEvent();
+		ev = Com_GetSystemEventAt( nowMs );
 
 		// write the journal value out if needed
 		if ( com_journal->integer == 1 ) {
@@ -2112,6 +2121,10 @@ sysEvent_t	Com_GetRealEvent( void ) {
 	}
 
 	return ev;
+}
+
+sysEvent_t	Com_GetRealEvent( void ) {
+	return Com_GetRealEventAt( Sys_Milliseconds() );
 }
 
 
@@ -2167,12 +2180,16 @@ void Com_PushEvent( sysEvent_t *event ) {
 Com_GetEvent
 =================
 */
-sysEvent_t	Com_GetEvent( void ) {
+static sysEvent_t	Com_GetEventAt( int nowMs ) {
 	if ( com_pushedEventsHead > com_pushedEventsTail ) {
 		com_pushedEventsTail++;
 		return com_pushedEvents[ (com_pushedEventsTail-1) & (MAX_PUSHED_EVENTS-1) ];
 	}
-	return Com_GetRealEvent();
+	return Com_GetRealEventAt( nowMs );
+}
+
+sysEvent_t	Com_GetEvent( void ) {
+	return Com_GetEventAt( Sys_Milliseconds() );
 }
 
 /*
@@ -2207,7 +2224,7 @@ Com_EventLoop
 Returns last event time
 =================
 */
-int Com_EventLoop( void ) {
+int Com_EventLoopAt( int nowMs ) {
 	sysEvent_t	ev;
 	netadr_t	evFrom;
 	byte		bufData[MAX_MSGLEN];
@@ -2216,7 +2233,7 @@ int Com_EventLoop( void ) {
 	MSG_Init( &buf, bufData, sizeof( bufData ) );
 
 	while ( 1 ) {
-		ev = Com_GetEvent();
+		ev = Com_GetEventAt( nowMs );
 
 		// if no more events are available
 		if ( ev.evType == SE_NONE ) {
@@ -2266,6 +2283,10 @@ int Com_EventLoop( void ) {
 	}
 
 	return 0;	// never reached
+}
+
+int Com_EventLoop( void ) {
+	return Com_EventLoopAt( Sys_Milliseconds() );
 }
 
 /*
@@ -2935,6 +2956,13 @@ void Com_Init( char *commandLine ) {
 #else
 	com_maxfps = Cvar_Get ("com_maxfps", "85", CVAR_ARCHIVE);
 #endif
+	com_frameWait = Cvar_Get( "com_frameWait", "1", 0 );
+	Cvar_SetDescription( com_frameWait, "Exact-microsecond frame wait: sleep the budget remainder with "
+		"Sys_SleepUsec and pump events at 5 kHz (1, default) or use the old whole-millisecond NET_Sleep "
+		"shape (0). A/B switch." );
+	com_frameWaitMargin = Cvar_Get( "com_frameWaitMargin", "1", 0 );
+	Cvar_SetDescription( com_frameWaitMargin, "Spin margin (milliseconds) the frame wait leaves after the "
+		"exact sleep; the remainder below this is spun, not slept." );
 	com_blood = Cvar_Get ("com_blood", "1", CVAR_ARCHIVE);
 
 	com_logfile = Cvar_Get ("logfile", "0", CVAR_TEMP );
@@ -3234,6 +3262,59 @@ int Com_ModifyMsec( int msec ) {
 	return msec;
 }
 
+/* How often the frame wait drains events and the frame clock: 5 kHz is above
+   every input source's rate (EF2 COM_PACE_EVENT_POLL_USEC). */
+#define COM_PACE_EVENT_POLL_USEC 200
+
+/*
+=================
+Com_PaceUsec
+
+The frame budget's own clock: microseconds of monotonic time. Sys_Milliseconds
+stays the game's clock; the budget only ever reads deltas off this one.
+=================
+*/
+static int64_t Com_PaceUsec( void )
+{
+#ifdef _WIN32
+	return (int64_t)Sys_Milliseconds() * 1000;
+#else
+	struct timespec ts;
+
+	clock_gettime( CLOCK_MONOTONIC, &ts );
+	return (int64_t)ts.tv_sec * 1000000ll + (int64_t)ts.tv_nsec / 1000ll;
+#endif
+}
+
+/*
+=================
+LIMIT_WaitDecision
+
+How much of the remaining budget belongs to the OS sleep. The exact sub-ms tail
+is left to the spin so a 60 Hz budget is 16667us, not a 16ms floor plus a spin.
+=================
+*/
+static int LIMIT_WaitDecision( int minUsec, int elapsed, int marginUsec, int minimized )
+{
+	int remain;
+
+	if ( minUsec <= 0 )
+		return 0;
+	if ( elapsed < 0 )
+		elapsed = 0;
+
+	remain = minUsec - elapsed;
+	if ( remain <= 0 )
+		return 0;
+	if ( marginUsec < 0 )
+		marginUsec = 0;
+	if ( minimized )
+		return remain;
+	if ( remain <= marginUsec )
+		return 0;
+	return remain - marginUsec;
+}
+
 /*
 =================
 Com_TimeVal
@@ -3263,7 +3344,9 @@ void Com_Frame( void ) {
 
 	int		msec, minMsec;
 	int		timeVal, timeValSV;
-	static int	lastTime = 0, bias = 0;
+	static int	lastTime = 0;
+	qboolean	paceWait = qfalse;	// the us-budget wait ran (see the tail)
+	int			paceFrameStart = 0;
  
 	int		timeBeforeFirstEvents;
 	int		timeBeforeServer;
@@ -3292,62 +3375,177 @@ void Com_Frame( void ) {
 		timeBeforeFirstEvents = Sys_Milliseconds ();
 	}
 
-	// Figure out how much time we have
-	if(!com_timedemo->integer)
-	{
-		if(com_dedicated->integer)
-			minMsec = SV_FrameMsec();
-		else
+	// Figure out how much time we have.
+	//
+	// The single-player/client wait is EF2's exact-microsecond shape: the budget
+	// is 1000000/com_maxfps, the whole remainder minus the 1 ms margin goes to
+	// Sys_SleepUsec, and events are pumped on a fixed 5 kHz cadence while the
+	// deadline has not passed. The dedicated branch keeps the EF1 millisecond
+	// loop (it also has to feed SV_SendQueuedPackets), so a dedicated host is
+	// unaffected. com_frameWait 0 restores the old shape for an A/B.
+	if ( com_dedicated->integer ) {
+		minMsec = SV_FrameMsec();
+
+		do
 		{
-			if(com_minimized->integer && com_maxfpsMinimized->integer > 0)
-				minMsec = 1000 / com_maxfpsMinimized->integer;
-			else if(com_unfocused->integer && com_maxfpsUnfocused->integer > 0)
-				minMsec = 1000 / com_maxfpsUnfocused->integer;
-			else if(com_maxfps->integer > 0)
-				minMsec = 1000 / com_maxfps->integer;
+			if(com_sv_running->integer)
+			{
+				timeValSV = SV_SendQueuedPackets();
+
+				timeVal = Com_TimeVal(minMsec);
+
+				if(timeValSV < timeVal)
+					timeVal = timeValSV;
+			}
 			else
-				minMsec = 1;
-			
-			timeVal = com_frameTime - lastTime;
-			bias += timeVal - minMsec;
-			
-			if(bias > minMsec)
-				bias = minMsec;
-			
-			// Adjust minMsec if previous frame took too long to render so
-			// that framerate is stable at the requested value.
-			minMsec -= bias;
-		}
-	}
-	else
-		minMsec = 1;
+				timeVal = Com_TimeVal(minMsec);
 
-	do
-	{
-		if(com_sv_running->integer)
+			if(com_busyWait->integer || timeVal < 1)
+				NET_Sleep(0);
+			else
+				NET_Sleep(timeVal - 1);
+		} while(Com_TimeVal(minMsec));
+
+		if ( lastTime > com_frameTime )
+			lastTime = com_frameTime;
+		msec = com_frameTime - lastTime;
+		if ( msec < 1 )
+			msec = 1;
+	} else if ( !com_timedemo->integer && !com_frameWait->integer ) {
+		// Old EF1 shape, kept behind com_frameWait 0: a whole-ms sleep and a
+		// spin tail. This is the A/B arm for the pacing row.
+		if(com_minimized->integer && com_maxfpsMinimized->integer > 0)
+			minMsec = 1000 / com_maxfpsMinimized->integer;
+		else if(com_unfocused->integer && com_maxfpsUnfocused->integer > 0)
+			minMsec = 1000 / com_maxfpsUnfocused->integer;
+		else if(com_maxfps->integer > 0)
+			minMsec = 1000 / com_maxfps->integer;
+		else
+			minMsec = 1;
+
+		do
 		{
-			timeValSV = SV_SendQueuedPackets();
-			
 			timeVal = Com_TimeVal(minMsec);
 
-			if(timeValSV < timeVal)
-				timeVal = timeValSV;
+			if(com_busyWait->integer || timeVal < 1)
+				NET_Sleep(0);
+			else
+				NET_Sleep(timeVal - 1);
+		} while(Com_TimeVal(minMsec));
+
+		if ( lastTime > com_frameTime )
+			lastTime = com_frameTime;
+		msec = com_frameTime - lastTime;
+		if ( msec < 1 )
+			msec = 1;
+	} else {
+		static int64_t	lastPace = 0;		// end of the previous frame's wait
+		static int		s_pacePeriod = 0;	// last full deadline-to-deadline period
+		static int		limitBias = 0;		// drift accumulator, one frame each way
+		int64_t			minUsec;
+		int64_t			paceSpent;
+
+		if ( com_timedemo->integer )
+			minUsec = 0;
+		else if ( com_minimized->integer && com_maxfpsMinimized->integer > 0 )
+			minUsec = 1000000 / com_maxfpsMinimized->integer;
+		else if ( com_unfocused->integer && com_maxfpsUnfocused->integer > 0 )
+			minUsec = 1000000 / com_maxfpsUnfocused->integer;
+		else if ( com_maxfps->integer > 0 )
+			minUsec = 1000000 / com_maxfps->integer;
+		else
+			minUsec = 0;
+
+		if ( minUsec > 0 && s_pacePeriod > 0 ) {
+			limitBias += s_pacePeriod - (int)minUsec;
+			if ( limitBias > (int)minUsec )
+				limitBias = (int)minUsec;		// one frame of catch-up, no more
+			if ( limitBias < -(int)minUsec )
+				limitBias = -(int)minUsec;		// and one frame of slack the other way
+
+			minUsec -= limitBias;
+			if ( minUsec < 1000 )
+				minUsec = 1000;					// a spent budget is a fast frame, never a hot loop
 		}
-		else
-			timeVal = Com_TimeVal(minMsec);
-		
-		if(com_busyWait->integer || timeVal < 1)
-			NET_Sleep(0);
-		else
-			NET_Sleep(timeVal - 1);
-	} while(Com_TimeVal(minMsec));
-	
+
+		paceSpent = Com_PaceUsec() - lastPace;
+		if ( paceSpent < 0 )
+			paceSpent = 0;
+
+		if ( minUsec > 0 ) {
+			int limitRemain = LIMIT_WaitDecision( (int)minUsec, (int)paceSpent,
+				com_frameWaitMargin->integer * 1000, com_minimized->integer );
+
+			if ( limitRemain > 0 )
+				Sys_SleepUsec( limitRemain );
+		}
+
+		if ( minUsec > 0 ) {
+			int64_t paceNow;
+			int64_t nextPoll = 0;
+			int64_t lastPoll = -1;
+
+			do
+			{
+				paceNow = Com_PaceUsec();
+				if ( paceNow >= nextPoll ) {
+					com_frameTime = Com_EventLoopAt( Sys_MillisecondsFromUsec( paceNow ) );
+					nextPoll = paceNow + COM_PACE_EVENT_POLL_USEC;
+					lastPoll = paceNow;
+				}
+
+				if ( lastTime > com_frameTime )
+					lastTime = com_frameTime;
+
+				msec = com_frameTime - lastTime;
+			} while ( ( Com_PaceUsec() - lastPace < minUsec ) || ( msec < 1 ) );
+
+			// The leaving pass pumps once more, so the frame's last events and
+			// its exit time are not up to one poll interval stale.
+			paceNow = Com_PaceUsec();
+			if ( lastPoll != paceNow )
+				com_frameTime = Com_EventLoopAt( Sys_MillisecondsFromUsec( paceNow ) );
+		} else {
+			// Off budget: pump per pass but still owe a millisecond.
+			do
+			{
+				com_frameTime = Com_EventLoop();
+
+				if ( lastTime > com_frameTime )
+					lastTime = com_frameTime;
+
+				msec = com_frameTime - lastTime;
+			} while ( msec < 1 );
+		}
+
+		{
+			int64_t paceEnd = Com_PaceUsec();
+
+			s_pacePeriod = ( lastPace > 0 && paceEnd > lastPace ) ? (int)( paceEnd - lastPace ) : 0;
+			if ( s_pacePeriod > 1000000 )
+				s_pacePeriod = 1000000;		// a stall is not a frame
+			lastPace = paceEnd;
+		}
+
+		paceWait = qtrue;
+		paceFrameStart = com_frameTime;
+	}
+
 	IN_Frame();
 
-	lastTime = com_frameTime;
-	com_frameTime = Com_EventLoop();
-	
-	msec = com_frameTime - lastTime;
+	if ( paceWait ) {
+		// The wait loop already advanced com_frameTime and msec is the frame
+		// duration against lastTime; the final pump only delivers the events
+		// IN_Frame just queued. EF2's loop has the same split, and it keeps a
+		// 60 Hz frame's msec at ~16 instead of the sub-ms gap to this pump.
+		com_frameTime = Com_EventLoopAt( Sys_MillisecondsFromUsec( Com_PaceUsec() ) );
+		lastTime = paceFrameStart;
+	} else {
+		lastTime = com_frameTime;
+		com_frameTime = Com_EventLoop();
+
+		msec = com_frameTime - lastTime;
+	}
 
 	Cbuf_Execute ();
 
