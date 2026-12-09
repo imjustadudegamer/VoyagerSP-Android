@@ -119,6 +119,42 @@ tools/device_perf.sh faults 30           # per-second minor faults / RSS (buffer
 
 `device_perf.sh` never starts the app; it attaches to the running pid.
 
+## 2b. 1.3.11 acceptance — textures, MSAA, 2D
+
+**0. Log lines that changed.** Expect
+`GLES3: vertex stream N bytes (…), index stream M bytes`,
+`GLES3: target screenMap : complete (W/16 x H/16, …)`, and on a Mali/PowerVR part
+`GLES3: MSAA capped to 1 sample on <renderer> (…)`. `samples=1` in the config
+line is the expected state on the Pixel 8 now; the resolve and the MSAA target
+are gone with it.
+
+**1. Textures (the black/missing class).** Look at in-game HUD/LCARS panels and
+at non-square world art (strip lights, monitors, signage, decals) in a lit room.
+They must be textured, not black. The cause was GL mipmap completeness: the
+engine's chain stops when either dimension reaches 1, so any non-square
+mipmapped texture was incomplete and sampled (0,0,0,1). Menu art (NoMip) was
+never affected. If a *square* texture is still black, that is a different bug:
+report which one (`r_showImages` cycles every image on screen) and its size.
+
+**2. MSAA.** `r_ext_multisample` 4 on the Pixel 8 should now log the cap line and
+run at 1 sample. If the lag is still present with 1 sample, the remaining cost is
+CPU/texture-side; `tools/device_perf.sh cpu|frames|faults` attaches to the
+running app and the simpleperf profile from the release build will name it.
+
+**3. 2D.** HUD and touch overlay must be on top of the world. The 2D phase is
+now entered from both `vk_bind_pipeline()` and `vk_draw_geometry()`, resolves
+MSAA first, binds the main target, and recomputes the mvp whenever the
+projection mode changed since the last `vk_update_mvp()` — a 2D quad drawn with
+the 3D matrix is placed off the clip volume and disappears, which was the
+strongest remaining mechanism. The touch overlay (`gfx/touch/*`, registered with
+`RegisterShaderNoMip`) goes through the same `RB_StretchPic` → 2D-phase path as
+the HUD.
+
+**4. Build-time seam guard.** `tools/check-renderer-seams.sh` runs on every
+build; a new `#ifdef USE_VULKAN` in the shared front end fails it until it is
+audited (`--update` after review). Do not `--update` a site without reading
+AUDIT.md §5h.5.
+
 ## 3. Likely failure signatures
 
 | Log / symptom | Meaning | Where to look |

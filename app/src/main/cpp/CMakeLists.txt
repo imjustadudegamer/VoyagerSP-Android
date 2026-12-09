@@ -89,3 +89,23 @@ endif()
 
 # Your game and its CMakeLists.txt are in a subfolder named "src"
 add_subdirectory(src)
+
+# ---------------------------------------------------------------------------
+# Shared-front-end convention guard
+#
+# renderergles3 compiles renderervk/tr_*.c unchanged (AUDIT.md §4), so every
+# `#ifdef USE_VULKAN` in that front end is also a Vulkan-convention assumption
+# the GLES3 backend silently inherits -- which is how Vulkan's [0,1] clip-space
+# projection leaked into GL and caused z-fighting (AUDIT.md §5h.1). This runs
+# tools/check-renderer-seams.sh on every build and fails it when the audited set
+# of seams changes, so the next leak is caught here instead of on a device.
+# Skipped when bash is unavailable (the check is a shell script).
+# ---------------------------------------------------------------------------
+find_program(EF_BASH_PROGRAM bash)
+set(EF_SEAM_CHECK "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/check-renderer-seams.sh")
+if(EF_BASH_PROGRAM AND EXISTS "${EF_SEAM_CHECK}")
+  add_custom_target(check_renderer_seams ALL
+    COMMAND "${EF_BASH_PROGRAM}" "${EF_SEAM_CHECK}" --quiet
+    COMMENT "Checking shared renderer USE_VULKAN seams"
+    VERBATIM)
+endif()

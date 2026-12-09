@@ -114,6 +114,8 @@ static GLuint			gl3_ubo;
 #define GL3_STREAM_SIZE				( GL3_STREAM_VERTS * GL3_STREAM_BYTES_PER_VERT + 16 )
 #define GL3_ATTR_MAX_SLICE_BYTES	( GL3_STREAM_VERTS * 16 )
 static uint32_t			gl3_vbo_size;		// bytes actually in the store
+static byte				*gl3_vbo_cpu;		// CPU side of the stream: one glBufferSubData per draw
+static uint32_t			gl3_ibo_size;		// bytes actually in the index store
 static byte				*gl3_zero_attr;		// zero source for an input with no front-end array
 static qboolean			gl3_attr_anomaly_reported;
 
@@ -1507,16 +1509,33 @@ static void GL3_DestroyTarget( GLuint *fbo, GLuint *color, GLuint *depth )
 	if ( *depth ) { qglDeleteRenderbuffers( 1, depth ); *depth = 0; }
 }
 
-// MSAA selection. The Vulkan module gates MSAA off on Mali/PowerVR because of a
-// Vulkan device-loss defect under multisampled rendering (see NOTES.md and
-// renderervk/vk.c); that defect is a Vulkan swapchain/queue problem and has no
-// GLES equivalent, so the gate is deliberately NOT copied here: GLES 3.2
-// multisampled renderbuffers are core and both the Mali and Adreno drivers
-// handle them. What the user selected with r_ext_multisample is honoured, capped
-// by GL_MAX_SAMPLES and refused if the multisampled framebuffer turns out to be
-// incomplete (GL3_CreateMSAA falls back to 1 sample and says so).
+// MSAA selection.
+//
+// GLES 3.2 multisampled renderbuffers are core and both Mali and Adreno handle
+// them, so the *correctness* reason for the Vulkan module's Mali/PowerVR gate
+// (a Vulkan swapchain/queue device-loss defect) does not apply here. The *cost*
+// reason does: these parts are tile-based, and the backend renders the whole
+// scene at 4x and then resolves the full colour attachment once per frame. On
+// the Pixel 8 (Mali-G715, 2400x1080) `r_ext_multisample 4` -- which the port's
+// android defaults carry, written for a Vulkan build where the gate kept it off
+// -- measured as a large frame-time regression, so a tiler is capped to 1
+// sample unless `r_ext_multisample` is explicitly raised above the port default
+// (4), i.e. a user who wants it can still ask for 8/16 and get it.
+//
+// This is deliberately the same observable behaviour as Vulkan on those devices
+// (Vulkan disables MSAA there for its own reason), so "the same scene under
+// vulkan" stays a valid reference.
+#define GL3_TILER_MSAA_CEILING 4
+
+static qboolean GL3_IsTileBased( const char *renderer )
+{
+	return ( renderer && ( Q_stristr( renderer, "Mali" ) || Q_stristr( renderer, "PowerVR" ) ) ) ? qtrue : qfalse;
+}
+
+// Only called from vk_initialize(), i.e. once per renderer init/restart.
 static int GL3_ChooseSamples( void )
 {
+	const char *renderer = qglGetString ? (const char *)qglGetString( GL_RENDERER ) : "";
 	GLint maxSamples = 1;
 	int requested = r_ext_multisample ? r_ext_multisample->integer : 1;
 
@@ -1526,6 +1545,15 @@ static int GL3_ChooseSamples( void )
 	qglGetIntegerv( GL_MAX_SAMPLES, &maxSamples );
 	if ( maxSamples < 2 )
 		return 1;
+
+	if ( GL3_IsTileBased( renderer ) && requested <= GL3_TILER_MSAA_CEILING ) {
+		ri.Printf( PRINT_ALL,
+			"GLES3: MSAA capped to 1 sample on %s (tile-based GPU: full-scene 4x plus a "
+			"per-frame full-resolve is not worth the bandwidth here; raise "
+			"r_ext_multisample above %d to force it)\n", renderer, GL3_TILER_MSAA_CEILING );
+		return 1;
+	}
+
 	if ( requested > maxSamples )
 		requested = maxSamples;
 
@@ -1965,8 +1993,27 @@ void vk_initialize( void )
 		qglGetBufferParameteriv( GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &store );
 		gl3_vbo_size = store > 0 ? (uint32_t)store : (uint32_t)GL3_STREAM_SIZE;
 		qglBindBuffer( GL_ARRAY_BUFFER, 0 );
-		ri.Printf( PRINT_ALL, "GLES3: vertex stream %u bytes (%d requested, %u KB)\n",
-			gl3_vbo_size, (int)GL3_STREAM_SIZE, gl3_vbo_size / 1024 );
+
+		// One CPU-side staging image for the whole stream: a draw fills it and
+		// issues a single glBufferSubData instead of one per attribute (3..8 on
+		// the multitexture/blend permutations).
+		if ( !gl3_vbo_cpu )
+			gl3_vbo_cpu = (byte *)ri.Malloc( (int)gl3_vbo_size );
+
+		// The index store is allocated once and never resized. It used to be
+		// re-specified with glBufferData on every draw, i.e. a driver-side
+		// allocation per draw call.
+		qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
+		qglBufferData( GL_ELEMENT_ARRAY_BUFFER,
+			(GLsizeiptr)( SHADER_MAX_INDEXES * (int)sizeof( glIndex_t ) ), NULL, GL_STREAM_DRAW );
+		qglGetBufferParameteriv( GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &store );
+		gl3_ibo_size = store > 0 ? (uint32_t)store
+			: (uint32_t)( SHADER_MAX_INDEXES * (int)sizeof( glIndex_t ) );
+		qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, 0 );
+
+		ri.Printf( PRINT_ALL, "GLES3: vertex stream %u bytes (%d requested, %u KB), "
+			"index stream %u bytes\n",
+			gl3_vbo_size, (int)GL3_STREAM_SIZE, gl3_vbo_size / 1024, gl3_ibo_size );
 	}
 
 	if ( !gl3_zero_attr ) {
@@ -2070,7 +2117,12 @@ void vk_shutdown( refShutdownCode_t code )
 		ri.Free( gl3_zero_attr );
 		gl3_zero_attr = NULL;
 	}
+	if ( gl3_vbo_cpu ) {
+		ri.Free( gl3_vbo_cpu );
+		gl3_vbo_cpu = NULL;
+	}
 	gl3_vbo_size = 0;
+	gl3_ibo_size = 0;
 	gl3_attr_anomaly_reported = qfalse;
 
 	vk.active = qfalse;
@@ -2224,21 +2276,41 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height,
 	}
 
 	qglPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
-	while ( level < mipmaps && ( w > 0 || h > 0 ) ) {
-		int mw = w > 0 ? w : 1;
-		int mh = h > 0 ? h : 1;
-		int mip_size = mw * mh * 4;
+	{
+		int last_w = 0, last_h = 0;
 
-		if ( ( src - pixels ) + mip_size > size )
-			break;
+		while ( level < mipmaps && ( w > 0 || h > 0 ) ) {
+			int mw = w > 0 ? w : 1;
+			int mh = h > 0 ? h : 1;
+			int mip_size = mw * mh * 4;
 
-		qglTexImage2D( GL_TEXTURE_2D, level, GL_RGBA8, mw, mh, 0,
-			GL_RGBA, GL_UNSIGNED_BYTE, src );
+			if ( ( src - pixels ) + mip_size > size )
+				break;
 
-		src += mip_size;
-		w /= 2;
-		h /= 2;
-		level++;
+			qglTexImage2D( GL_TEXTURE_2D, level, GL_RGBA8, mw, mh, 0,
+				GL_RGBA, GL_UNSIGNED_BYTE, src );
+
+			last_w = mw;
+			last_h = mh;
+			src += mip_size;
+			w /= 2;
+			h /= 2;
+			level++;
+		}
+
+		// GLES mipmap completeness (3.8.13): a texture sampled with a mipmap
+		// min filter must have every level from 0 through floor(log2(max(w,h)))
+		// defined, otherwise sampling returns (0,0,0,1) -- a BLACK texture.
+		// The shared uploader (tr_image.c generate_image_upload_data) stops the
+		// chain as soon as either dimension reaches 1, so any non-square
+		// texture (256x32, 512x128, LCARS/HUD panels, ...) arrives with a short
+		// chain. Vulkan has no completeness rule -- image mipLevels simply
+		// bounds the LOD -- so only this backend showed those textures as black.
+		// Fill the tail from level 0. (Levels 1..last already uploaded are
+		// regenerated by the driver from the same base data; visually
+		// equivalent, and it is a load-time cost only.)
+		if ( mipmaps > 1 && ( last_w > 1 || last_h > 1 ) )
+			qglGenerateMipmap( GL_TEXTURE_2D );
 	}
 
 	// Pick the filter from what was actually uploaded, not from the IMGFLAG:
@@ -2797,6 +2869,7 @@ void vk_begin_frame( void )
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
 	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
+	qglBindBufferBase( GL_UNIFORM_BUFFER, 0, gl3_ubo );
 	// The uniform staging area is a write-only ring for this frame: every
 	// VK_PushUniform() state offset is rewritten before it is read, and the
 	// cursor starts at 0. Zeroing the whole 4 MB store here was a per-frame
@@ -3084,6 +3157,8 @@ static void GL3_BindLightingGeometry( int bundle )
 	qglBindVertexArray( gl3_vao );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 
+	// Same one-upload contract as GL3_BindTessellation(): stage on the CPU,
+	// then a single glBufferSubData.
 	for ( i = 0; i < 3; i++ ) {
 		GLsizeiptr bytes = (GLsizeiptr)count * layout[i].stride;
 		const void *p = src[i];
@@ -3097,12 +3172,14 @@ static void GL3_BindLightingGeometry( int bundle )
 			p = gl3_zero_attr;
 		}
 
-		qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, bytes, p );
+		Com_Memcpy( gl3_vbo_cpu + offset, p, (size_t)bytes );
 		qglEnableVertexAttribArray( layout[i].loc );
 		qglVertexAttribPointer( layout[i].loc, layout[i].size, GL_FLOAT, GL_FALSE,
 			layout[i].stride, (const void *)(uintptr_t)offset );
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
 	}
+
+	qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
 }
 
 // Upload this stage's vertex inputs into the fixed stream buffer.
@@ -3199,6 +3276,10 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 	qglBindVertexArray( gl3_vao );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 
+	// Pack every consumed input into the CPU staging image first, then hand the
+	// driver one glBufferSubData for the whole draw. The old loop issued one
+	// upload per attribute (3..8 of them on the multitexture/blend
+	// permutations); the bytes and the offsets are identical.
 	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
 		const gl3_attr_def_t *a = &gl3_attr_defs[i];
 		GLsizeiptr bytes;
@@ -3226,7 +3307,7 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 			src = gl3_zero_attr;
 		}
 
-		qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, bytes, src );
+		Com_Memcpy( gl3_vbo_cpu + offset, src, (size_t)bytes );
 		qglEnableVertexAttribArray( a->loc );
 		qglVertexAttribPointer( a->loc, a->size, a->type, a->normalized, a->stride,
 			(const void *)(uintptr_t)offset );
@@ -3234,6 +3315,7 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
 	}
 
+	qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
 }
 
 void vk_bind_index( void )
@@ -3248,9 +3330,21 @@ void vk_bind_index_ext( const int numIndexes, const uint32_t *indexes )
 		return;
 	}
 
+	if ( (uint32_t)numIndexes * (uint32_t)sizeof( glIndex_t ) > gl3_ibo_size ) {
+		if ( !gl3_attr_anomaly_reported ) {
+			gl3_attr_anomaly_reported = qtrue;
+			ri.Printf( PRINT_WARNING, "GLES3: index stream overflow: %d indexes of %u -- draw skipped\n",
+				numIndexes, gl3_ibo_size / (uint32_t)sizeof( glIndex_t ) );
+		}
+		gl3_cmd.num_indexes = 0;
+		return;
+	}
+
+	// The store is allocated once at init: re-specifying it with glBufferData on
+	// every draw was a driver-side allocation per draw call.
 	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
-	qglBufferData( GL_ELEMENT_ARRAY_BUFFER, numIndexes * (int)sizeof( glIndex_t ),
-		indexes, GL_STREAM_DRAW );
+	qglBufferSubData( GL_ELEMENT_ARRAY_BUFFER, 0,
+		(GLsizeiptr)( numIndexes * (int)sizeof( glIndex_t ) ), indexes );
 	gl3_cmd.num_indexes = numIndexes;
 }
 
@@ -3296,9 +3390,11 @@ static void GL3_UploadUniforms( void )
 	if ( offset + size > GL3_UNIFORM_STAGE_SIZE )
 		offset = 0;
 
+	// gl3_ubo is bound to uniform block binding point 0 once per frame
+	// (vk_begin_frame); the buffer object never changes, so only the contents
+	// are updated here.
 	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
 	qglBufferSubData( GL_UNIFORM_BUFFER, 0, (GLsizeiptr)size, gl3_uniform_stage + offset );
-	qglBindBufferBase( GL_UNIFORM_BUFFER, 0, gl3_ubo );
 }
 
 // The front end bakes the primitive topology into the pipeline def and the
@@ -3346,6 +3442,13 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 		gl3_lighting = qfalse;	// never leak the lighting attribute layout into the next draw
 		return;		// permutation failed to build; never draw with a stale program
 	}
+
+	// Belt and braces for the 2D phase: vk_bind_pipeline() already enters it
+	// before applying the pipeline's state, but the target/state guarantee must
+	// not depend on that call having happened for *this* draw. The function is
+	// idempotent (one boolean) so this costs nothing in the normal path.
+	if ( backEnd.projection2D )
+		GL3_Begin2DPhase();
 
 	GL3_UpdateViewport( depth_range );
 
