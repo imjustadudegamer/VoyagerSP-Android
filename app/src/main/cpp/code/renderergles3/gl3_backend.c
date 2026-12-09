@@ -119,6 +119,77 @@ static uint32_t			gl3_ibo_size;		// bytes actually in the index store
 static byte				*gl3_zero_attr;		// zero source for an input with no front-end array
 static qboolean			gl3_attr_anomaly_reported;
 
+// ---------------------------------------------------------------------------
+// Geometry stores
+//
+// Every draw used to hand the driver its vertices, indices and uniform block
+// with glBufferSubData(). On a tile-based Adreno that is not a copy into a
+// mapped ring: simpleperf on the Thor (8 s, 33k samples) showed 70% of all
+// samples in the kernel with __pi_dcache_clean_poc 12.2%, __pi_clear_page
+// 12.1%, memcpy_opt 8.9%, unmap_page_range 2.1%, __flush_tlb_range 1.3% and the
+// VMA walkers (find_vma_from_tree/get_vma 4.4%) -- i.e. the driver allocating,
+// zeroing, mapping and cache-cleaning memory for every send, in the SDLThread,
+// while the GPU sat at 30%. EF2 measured the same pathology on this hardware
+// (docs/RENDERER.md): a per-batch glBufferData cost a size-independent ~12 ms
+// and is fixed by allocating each store ONCE and writing through a persistent
+// mapping, so a batch costs a memcpy and no driver call at all.
+//
+// One store per frame in flight, rotating by frame (GL3_STORE_COUNT). A frame
+// appends its vertices/indices/uniforms and never wraps, so a draw's data is
+// never overwritten before the GPU reads it; the store is reused
+// GL3_STORE_COUNT-1 frames later, and a GLsync fence placed at the end of the
+// frame that used it is waited on before reuse. If the extension is missing (or
+// r_tessMap 0) the shape is kept but each frame orphans its store once
+// (glBufferData(NULL)) and the appends become glBufferSubData at the same
+// advancing offsets: one allocation per frame instead of one per draw.
+// ---------------------------------------------------------------------------
+#define GL3_STORE_COUNT			3
+#define GL3_STORE_INIT_BYTES	( 4u * 1024u * 1024u )
+#define GL3_STORE_MAX_BYTES		( 8u * 1024u * 1024u )
+
+#ifndef GL_MAP_PERSISTENT_BIT_EXT
+#define GL_MAP_PERSISTENT_BIT_EXT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT_EXT
+#define GL_MAP_COHERENT_BIT_EXT 0x0080
+#endif
+
+typedef struct {
+	GLuint		buffer;
+	byte		*mapped;	// non-NULL on the persistent-mapped path
+	uint32_t	size;
+	uint32_t	used;		// append cursor for the current frame
+	GLsync		fence;		// signalled when the GPU finished the frame that used it
+} gl3_store_t;
+
+static gl3_store_t		gl3_store[GL3_STORE_COUNT];
+static int				gl3_store_cur = -1;
+static gl3_store_t		*gl3_store_frame;		// store in use this frame, or NULL
+static qboolean			gl3_store_enabled;		// r_tessMap and a usable path
+static qboolean			gl3_store_persistent;	// GL_EXT_buffer_storage mapped
+static uint32_t			gl3_store_want;			// largest per-frame need seen (stores grow to it)
+static uint32_t			gl3_uniform_align = 256;	// GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
+static qboolean			gl3_store_overflow_reported;
+static cvar_t			*r_tessMap;
+
+// The buffer holding this draw's data and its offset inside it. Set by the
+// binders; read by vk_draw_geometry.
+static GLuint			gl3_draw_vbo, gl3_draw_ibo, gl3_draw_ubo;
+
+// Fixed-function state that is re-derived per draw but rarely changes between
+// consecutive draws of the same pass (world surfaces share the viewport, the
+// scissor and the depth range; a shader batch repeats its program). EF2's GLES3
+// backend keeps the same dedupe (tr_backend.c s_walkWindowValid /
+// GLES3_ApplyStateBits); it removes several driver calls per draw on hardware
+// where each one is a validation pass. 0 = "no program", matching GL.
+static GLuint			gl3_program_bound;
+static int				gl3_vp_cache[4] = { -1, -1, -1, -1 };
+static int				gl3_sc_cache[4] = { -1, -1, -1, -1 };
+static float			gl3_dr_cache[2] = { -1.0f, -1.0f };
+static uint32_t			gl3_draw_index_offset;
+static GLuint			gl3_bound_vbo, gl3_bound_ibo;	// dedupe redundant binds
+static qboolean			gl3_draw_skip;		// this draw cannot be fed its inputs
+
 static GLuint			gl3_main_fbo;
 static GLuint			gl3_main_color;
 static GLuint			gl3_main_depth;
@@ -289,6 +360,14 @@ int vk_device_lost_report( char *out, int outSize )
 // ---------------------------------------------------------------------------
 
 #define GL3_MAX_GL_ERRORS 16
+
+static void GL3_UseProgram( GLuint program )
+{
+	if ( gl3_program_bound == program )
+		return;
+	qglUseProgram( program );
+	gl3_program_bound = program;
+}
 
 static const char *GL3_ErrorName( GLenum err )
 {
@@ -1190,7 +1269,7 @@ static gl3_program_t *GL3_GetProgram( const Vk_Pipeline_Def *def )
 	// bug on every multitexture/fixed-colour/identity stage. The sampler units
 	// are also set here so a driver that ignores layout(binding=) still samples
 	// the right textures.
-	qglUseProgram( prog->program );
+	GL3_UseProgram( prog->program );
 
 	if ( prog->loc_texture0 >= 0 ) qglUniform1i( prog->loc_texture0, 0 );
 	if ( prog->loc_texture1 >= 0 ) qglUniform1i( prog->loc_texture1, 1 );
@@ -1210,7 +1289,7 @@ static gl3_program_t *GL3_GetProgram( const Vk_Pipeline_Def *def )
 	if ( prog->loc_identity_alpha >= 0 ) qglUniform1f( prog->loc_identity_alpha, 1.0f );
 	if ( prog->loc_acff >= 0 ) qglUniform1i( prog->loc_acff, 0 );
 
-	qglUseProgram( 0 );
+	GL3_UseProgram( 0 );
 
 	prog->tex_mode = info.tex_mode;
 	prog->color_mode = info.color_mode;
@@ -1411,39 +1490,54 @@ static void GL3_ScissorRect( int *x, int *y, int *w, int *h )
 static void GL3_UpdateViewport( Vk_Depth_Range depth_range )
 {
 	int x, y, w, h;
+	float zn, zf;
 
 	GL3_ViewportRect( &x, &y, &w, &h );
-	qglViewport( x, y, w, h );
+	if ( x != gl3_vp_cache[0] || y != gl3_vp_cache[1] || w != gl3_vp_cache[2] || h != gl3_vp_cache[3] ) {
+		qglViewport( x, y, w, h );
+		gl3_vp_cache[0] = x; gl3_vp_cache[1] = y;
+		gl3_vp_cache[2] = w; gl3_vp_cache[3] = h;
+	}
 
 	GL3_ScissorRect( &x, &y, &w, &h );
-	qglScissor( x, y, w, h );
+	if ( x != gl3_sc_cache[0] || y != gl3_sc_cache[1] || w != gl3_sc_cache[2] || h != gl3_sc_cache[3] ) {
+		qglScissor( x, y, w, h );
+		gl3_sc_cache[0] = x; gl3_sc_cache[1] = y;
+		gl3_sc_cache[2] = w; gl3_sc_cache[3] = h;
+	}
 	qglEnable( GL_SCISSOR_TEST );
 
 	switch ( depth_range ) {
 	case DEPTH_RANGE_ZERO:
 #ifdef USE_REVERSED_DEPTH
-		qglDepthRangef( 1.0f, 1.0f );
+		zn = 1.0f; zf = 1.0f;
 #else
-		qglDepthRangef( 0.0f, 0.0f );
+		zn = 0.0f; zf = 0.0f;
 #endif
 		break;
 	case DEPTH_RANGE_ONE:
 #ifdef USE_REVERSED_DEPTH
-		qglDepthRangef( 0.0f, 0.0f );
+		zn = 0.0f; zf = 0.0f;
 #else
-		qglDepthRangef( 1.0f, 1.0f );
+		zn = 1.0f; zf = 1.0f;
 #endif
 		break;
 	case DEPTH_RANGE_WEAPON:
 #ifdef USE_REVERSED_DEPTH
-		qglDepthRangef( 0.6f, 1.0f );
+		zn = 0.6f; zf = 1.0f;
 #else
-		qglDepthRangef( 0.0f, 0.3f );
+		zn = 0.0f; zf = 0.3f;
 #endif
 		break;
 	default:
-		qglDepthRangef( 0.0f, 1.0f );
+		zn = 0.0f; zf = 1.0f;
 		break;
+	}
+
+	if ( zn != gl3_dr_cache[0] || zf != gl3_dr_cache[1] ) {
+		qglDepthRangef( zn, zf );
+		gl3_dr_cache[0] = zn;
+		gl3_dr_cache[1] = zf;
 	}
 }
 
@@ -1526,6 +1620,11 @@ static void GL3_DestroyTarget( GLuint *fbo, GLuint *color, GLuint *depth )
 // (Vulkan disables MSAA there for its own reason), so "the same scene under
 // vulkan" stays a valid reference.
 #define GL3_TILER_MSAA_CEILING 4
+
+static qboolean GL3_StoreIsMapped( void )
+{
+	return ( gl3_store_frame && gl3_store_frame->mapped ) ? qtrue : qfalse;
+}
 
 static qboolean GL3_IsTileBased( const char *renderer )
 {
@@ -1783,7 +1882,7 @@ static void GL3_RunBloom( void )
 		return;
 
 	// Extraction.
-	qglUseProgram( gl3_prog_extract );
+	GL3_UseProgram( gl3_prog_extract );
 	if ( gl3_extract_loc[0] >= 0 ) qglUniform1i( gl3_extract_loc[0], 0 );
 	if ( gl3_extract_loc[1] >= 0 ) qglUniform1f( gl3_extract_loc[1], r_bloom_threshold->value );
 	if ( gl3_extract_loc[2] >= 0 ) qglUniform1i( gl3_extract_loc[2], r_bloom_threshold_mode->integer );
@@ -1791,7 +1890,7 @@ static void GL3_RunBloom( void )
 	GL3_BloomDraw( gl3_bloom_tex[0], gl3_width, gl3_height, gl3_main_color );
 
 	// Blur pairs; each level samples the previous level's vertical result.
-	qglUseProgram( gl3_prog_blur );
+	GL3_UseProgram( gl3_prog_blur );
 	if ( gl3_blur_loc[0] >= 0 ) qglUniform1i( gl3_blur_loc[0], 0 );
 	for ( i = 0; i < GL3_BLOOM_LEVELS; i++ ) {
 		GLuint src = ( i == 0 ) ? gl3_bloom_tex[0] : gl3_bloom_tex[2 + ( i - 1 ) * 2];
@@ -1808,7 +1907,7 @@ static void GL3_RunBloom( void )
 	// Additive composite into the resolved scene.
 	qglBindFramebuffer( GL_FRAMEBUFFER, gl3_main_fbo );
 	qglViewport( 0, 0, gl3_width, gl3_height );
-	qglUseProgram( gl3_prog_blend );
+	GL3_UseProgram( gl3_prog_blend );
 	for ( i = 0; i < 4; i++ ) {
 		qglActiveTexture( GL_TEXTURE0 + i );
 		qglBindTexture( GL_TEXTURE_2D, gl3_bloom_tex[2 + i * 2] );
@@ -1819,7 +1918,7 @@ static void GL3_RunBloom( void )
 	qglBlendFunc( GL_ONE, GL_ONE );
 	GL3_DrawFullscreenQuad();
 	qglDisable( GL_BLEND );
-	qglUseProgram( 0 );
+	GL3_UseProgram( 0 );
 }
 
 static void GL3_DestroyBloom( void )
@@ -1882,6 +1981,197 @@ static void GL3_CreateGammaProgram( void )
 // ---------------------------------------------------------------------------
 // Backend entry points
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Geometry store helpers (see the block comment above gl3_store[])
+// ---------------------------------------------------------------------------
+
+static void GL3_BindArrayBuffer( GLuint buffer )
+{
+	if ( gl3_bound_vbo == buffer )
+		return;
+	qglBindBuffer( GL_ARRAY_BUFFER, buffer );
+	gl3_bound_vbo = buffer;
+}
+
+static void GL3_BindElementBuffer( GLuint buffer )
+{
+	if ( gl3_bound_ibo == buffer )
+		return;
+	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, buffer );
+	gl3_bound_ibo = buffer;
+}
+
+static void GL3_StoreRelease( gl3_store_t *s )
+{
+	if ( s->fence ) {
+		qglDeleteSync( s->fence );
+		s->fence = 0;
+	}
+	if ( s->buffer ) {
+		if ( s->mapped ) {
+			qglBindBuffer( GL_ARRAY_BUFFER, s->buffer );
+			qglUnmapBuffer( GL_ARRAY_BUFFER );
+			s->mapped = NULL;
+			if ( gl3_bound_vbo == s->buffer )
+				gl3_bound_vbo = 0;
+		}
+		qglDeleteBuffers( 1, &s->buffer );
+		s->buffer = 0;
+	}
+	s->size = s->used = 0;
+}
+
+static void GL3_StoreCreate( gl3_store_t *s, uint32_t bytes )
+{
+	GLint got = 0;
+	GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+
+	qglGenBuffers( 1, &s->buffer );
+	if ( !s->buffer )
+		return;
+	qglBindBuffer( GL_ARRAY_BUFFER, s->buffer );
+	gl3_bound_vbo = s->buffer;
+
+	if ( gl3_store_persistent ) {
+		qglBufferStorageEXT( GL_ARRAY_BUFFER, (GLsizeiptr)bytes, NULL,
+			GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT );
+		s->mapped = (byte *)qglMapBufferRange( GL_ARRAY_BUFFER, 0, (GLsizeiptr)bytes,
+			access | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT );
+		if ( !s->mapped ) {
+			// The driver advertised the extension but refused a coherent
+			// persistent mapping. Immutable storage cannot be re-specified, so
+			// recreate the buffer and use the orphan+sub-data shape from here on
+			// for every store (mixed paths would be harder to reason about).
+			qglDeleteBuffers( 1, &s->buffer );
+			s->buffer = 0;
+			gl3_store_persistent = qfalse;
+			qglGenBuffers( 1, &s->buffer );
+			if ( !s->buffer )
+				return;
+			qglBindBuffer( GL_ARRAY_BUFFER, s->buffer );
+			gl3_bound_vbo = s->buffer;
+			qglBufferData( GL_ARRAY_BUFFER, (GLsizeiptr)bytes, NULL, GL_STREAM_DRAW );
+		}
+	} else {
+		qglBufferData( GL_ARRAY_BUFFER, (GLsizeiptr)bytes, NULL, GL_STREAM_DRAW );
+	}
+
+	qglGetBufferParameteriv( GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &got );
+	s->size = got > 0 ? (uint32_t)got : bytes;
+	s->used = 0;
+}
+
+// Open the store for this frame: rotate, wait on the fence from the frame that
+// used it last (GL3_STORE_COUNT frames ago), grow it if a frame needed more.
+static void GL3_StoreBeginFrame( void )
+{
+	gl3_store_t *s;
+
+	gl3_store_frame = NULL;
+	if ( !gl3_store_enabled )
+		return;
+
+	gl3_store_cur = ( gl3_store_cur + 1 ) % GL3_STORE_COUNT;
+	s = &gl3_store[gl3_store_cur];
+
+	if ( !s->buffer || ( s->size < gl3_store_want && s->size < GL3_STORE_MAX_BYTES ) ) {
+		uint32_t want = gl3_store_want;
+
+		if ( want < GL3_STORE_INIT_BYTES )
+			want = GL3_STORE_INIT_BYTES;
+		if ( want > GL3_STORE_MAX_BYTES )
+			want = GL3_STORE_MAX_BYTES;
+		GL3_StoreRelease( s );
+		GL3_StoreCreate( s, want );
+		if ( !s->buffer ) {
+			gl3_store_enabled = qfalse;
+			return;
+		}
+	}
+
+	if ( s->fence ) {
+		// Almost always already signalled (the store was submitted
+		// GL3_STORE_COUNT-1 frames ago); bound the wait so a slow GPU cannot
+		// wedge the thread. Only a mapped store needs the wait: the orphan path
+		// renames the storage instead.
+		if ( s->mapped )
+			qglClientWaitSync( s->fence, 0, 2000000ULL );
+		qglDeleteSync( s->fence );
+		s->fence = 0;
+	}
+
+	if ( !s->mapped ) {
+		// One orphan per frame: the only driver-side allocation left in the
+		// draw path, and it is what keeps the appends from stalling on the
+		// previous frame's reads. (A mapped store has immutable storage and must
+		// not be re-specified.)
+		qglBindBuffer( GL_ARRAY_BUFFER, s->buffer );
+		gl3_bound_vbo = s->buffer;
+		qglBufferData( GL_ARRAY_BUFFER, (GLsizeiptr)s->size, NULL, GL_STREAM_DRAW );
+	} else {
+		GL3_BindArrayBuffer( s->buffer );
+	}
+
+	s->used = 0;
+	gl3_store_frame = s;
+	gl3_bound_ibo = 0;	// the element array binding is VAO state per buffer
+}
+
+static void GL3_StoreEndFrame( void )
+{
+	gl3_store_t *s = gl3_store_frame;
+
+	gl3_store_frame = NULL;
+	if ( !s || !s->mapped )
+		return;
+
+	if ( s->fence )
+		qglDeleteSync( s->fence );
+	s->fence = qglFenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 );
+}
+
+// Reserve `bytes` (aligned) in this frame's store. False means "this draw does
+// not fit" -- the caller then uses the per-draw buffer, and the store grows at
+// the next frame boundary.
+static qboolean GL3_StoreReserve( uint32_t align, uint32_t bytes, uint32_t *offset )
+{
+	uint32_t off;
+
+	if ( !gl3_store_frame || !bytes )
+		return qfalse;
+
+	off = (uint32_t)PAD( gl3_store_frame->used, align );
+	if ( off + bytes > gl3_store_frame->size ) {
+		if ( off + bytes > gl3_store_want )
+			gl3_store_want = off + bytes;	// monotonic: every store grows to it
+		if ( !gl3_store_overflow_reported ) {
+			gl3_store_overflow_reported = qtrue;
+			ri.Printf( PRINT_WARNING,
+				"GLES3: geometry store low (%u + %u > %u): that draw takes the per-draw "
+				"path and the store grows next frame\n",
+				off, bytes, gl3_store_frame->size );
+		}
+		return qfalse;
+	}
+
+	gl3_store_frame->used = off + bytes;
+	*offset = off;
+	return qtrue;
+}
+
+// Write into the reserved range: a memcpy through the persistent mapping, or
+// one glBufferSubData at the same offset when the store is orphaned per frame.
+static void GL3_StoreWrite( uint32_t offset, const void *src, uint32_t bytes )
+{
+	if ( GL3_StoreIsMapped() ) {
+		Com_Memcpy( gl3_store_frame->mapped + offset, src, bytes );
+		return;
+	}
+
+	GL3_BindArrayBuffer( gl3_store_frame ? gl3_store_frame->buffer : 0 );
+	qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)bytes, src );
+}
 
 void vk_initialize( void )
 {
@@ -2020,6 +2310,51 @@ void vk_initialize( void )
 		gl3_zero_attr = (byte *)ri.Malloc( GL3_ATTR_MAX_SLICE_BYTES );
 		Com_Memset( gl3_zero_attr, 0, GL3_ATTR_MAX_SLICE_BYTES );
 	}
+
+	// Geometry stores (see the block comment above gl3_store[]). r_tessMap is
+	// the A/B switch EF2 used: 0 keeps the old per-draw upload shape, 1 uses
+	// the rotating stores. The extension check is a plain strstr on the GLES
+	// extension string because R_HaveExtension() is not compiled for this module.
+	{
+		GLint align = 0;
+
+		r_tessMap = ri.Cvar_Get( "r_tessMap", "1", CVAR_ARCHIVE_ND );
+		ri.Cvar_SetDescription( r_tessMap, "Upload tessellation through persistent-mapped rotating buffers "
+			"(1) or with one glBufferSubData per draw (0). 1 avoids a per-draw driver allocation." );
+
+		qglGetIntegerv( GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align );
+		if ( align > 0 )
+			gl3_uniform_align = (uint32_t)align;
+
+		gl3_store_persistent = qfalse;
+		if ( r_tessMap->integer && qglBufferStorageEXT &&
+		     strstr( glConfig.extensions_string, "GL_EXT_buffer_storage" ) ) {
+			gl3_store_persistent = qtrue;
+		}
+		gl3_store_enabled = r_tessMap->integer ? qtrue : qfalse;
+		gl3_store_cur = -1;
+		gl3_store_want = GL3_STORE_INIT_BYTES;
+		if ( gl3_store_enabled ) {
+			// Create the first store here so the init log can state the real
+			// size and the path this device will take; the first frame rotates
+			// back onto index 0 and reuses it.
+			GL3_StoreCreate( &gl3_store[0], GL3_STORE_INIT_BYTES );
+			if ( !gl3_store[0].buffer )
+				gl3_store_enabled = qfalse;
+		}
+
+		if ( gl3_store_enabled ) {
+			ri.Printf( PRINT_ALL, "GLES3: geometry stores: %d x %u KB, %s (uniform align %u)\n",
+				GL3_STORE_COUNT, gl3_store[0].size / 1024,
+				gl3_store_persistent ? "persistent-mapped (GL_EXT_buffer_storage)"
+					: "per-frame orphan + append-only sub-data",
+				gl3_uniform_align );
+		} else {
+			ri.Printf( PRINT_ALL, "GLES3: geometry stores disabled (%s); one "
+				"glBufferSubData per draw\n", r_tessMap->integer ? "store creation failed"
+					: "r_tessMap 0" );
+		}
+	}
 	qglBindVertexArray( 0 );
 
 	GL3_CreateTargets();
@@ -2077,6 +2412,10 @@ void vk_shutdown( refShutdownCode_t code )
 			qglDeleteProgram( gl3_programs[i].program );
 	}
 	gl3_program_count = 0;
+	gl3_program_bound = 0;
+	gl3_vp_cache[0] = gl3_vp_cache[1] = gl3_vp_cache[2] = gl3_vp_cache[3] = -1;
+	gl3_sc_cache[0] = gl3_sc_cache[1] = gl3_sc_cache[2] = gl3_sc_cache[3] = -1;
+	gl3_dr_cache[0] = gl3_dr_cache[1] = -1.0f;
 
 	GL3_DestroyTarget( &gl3_main_fbo, &gl3_main_color, &gl3_main_depth );
 	GL3_DestroyTarget( &gl3_screenmap_fbo, &gl3_screenmap_color, &gl3_screenmap_depth );
@@ -2120,6 +2459,15 @@ void vk_shutdown( refShutdownCode_t code )
 	if ( gl3_vbo_cpu ) {
 		ri.Free( gl3_vbo_cpu );
 		gl3_vbo_cpu = NULL;
+	}
+	{
+		int si;
+		for ( si = 0; si < GL3_STORE_COUNT; si++ )
+			GL3_StoreRelease( &gl3_store[si] );
+		gl3_store_cur = -1;
+		gl3_store_frame = NULL;
+		gl3_store_enabled = qfalse;
+		gl3_bound_vbo = gl3_bound_ibo = 0;
 	}
 	gl3_vbo_size = 0;
 	gl3_ibo_size = 0;
@@ -2745,6 +3093,8 @@ static void GL3_BeginTarget( GLuint fbo, qboolean clear )
 	qglViewport( 0, 0, w, h );
 	qglScissor( 0, 0, w, h );
 	qglEnable( GL_SCISSOR_TEST );
+	gl3_vp_cache[0] = 0; gl3_vp_cache[1] = 0; gl3_vp_cache[2] = w; gl3_vp_cache[3] = h;
+	gl3_sc_cache[0] = 0; gl3_sc_cache[1] = 0; gl3_sc_cache[2] = w; gl3_sc_cache[3] = h;
 
 	if ( clear ) {
 		qglClearColor( gl3_clear_color[0], gl3_clear_color[1], gl3_clear_color[2], gl3_clear_color[3] );
@@ -2763,7 +3113,7 @@ void vk_begin_main_render_pass( void )
 	GL3_SetRenderPassScale( RENDER_PASS_MAIN );
 	GL3_BeginTarget( gl3_main_fbo, qtrue );
 	gl3_in_2d = qfalse;
-	qglUseProgram( 0 );
+	GL3_UseProgram( 0 );
 	vk.cmd->last_pipeline = 0;
 }
 
@@ -2815,10 +3165,16 @@ static void GL3_Begin2DPhase( void )
 	qglViewport( 0, 0, gl3_width, gl3_height );
 	qglScissor( 0, 0, gl3_width, gl3_height );
 	qglEnable( GL_SCISSOR_TEST );
+	gl3_vp_cache[0] = 0; gl3_vp_cache[1] = 0;
+	gl3_vp_cache[2] = gl3_width; gl3_vp_cache[3] = gl3_height;
+	gl3_sc_cache[0] = 0; gl3_sc_cache[1] = 0;
+	gl3_sc_cache[2] = gl3_width; gl3_sc_cache[3] = gl3_height;
 
 	qglDisable( GL_DEPTH_TEST );
 	qglDepthMask( GL_FALSE );
 	qglDepthRangef( 0.0f, 1.0f );
+	gl3_dr_cache[0] = 0.0f;
+	gl3_dr_cache[1] = 1.0f;
 	qglDisable( GL_STENCIL_TEST );
 	qglDisable( GL_CULL_FACE );
 	qglDisable( GL_POLYGON_OFFSET_FILL );
@@ -2866,10 +3222,13 @@ void vk_begin_frame( void )
 	backEnd.screenMapDone = qfalse;
 
 	qglBindVertexArray( gl3_vao );
-	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
-	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
-	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
-	qglBindBufferBase( GL_UNIFORM_BUFFER, 0, gl3_ubo );
+	gl3_bound_vbo = gl3_bound_ibo = 0;
+	GL3_StoreBeginFrame();
+	if ( !gl3_store_frame ) {
+		// r_tessMap 0 / no extension: the per-draw buffers are the only path.
+		GL3_BindArrayBuffer( gl3_vbo );
+		GL3_BindElementBuffer( gl3_ibo );
+	}
 	// The uniform staging area is a write-only ring for this frame: every
 	// VK_PushUniform() state offset is rewritten before it is read, and the
 	// cursor starts at 0. Zeroing the whole 4 MB store here was a per-frame
@@ -2892,6 +3251,10 @@ void vk_end_frame( void )
 	if ( vk.frame_count == 0 )
 		return;
 	vk.frame_count = 0;
+
+	// Fence the store this frame appended into, so the frame that rotates back
+	// to it can tell whether the GPU is done reading it.
+	GL3_StoreEndFrame();
 
 	GL3_ResolveMSAA();
 
@@ -2930,6 +3293,7 @@ void vk_present_frame( void )
 
 	qglBindFramebuffer( GL_FRAMEBUFFER, 0 );
 	qglViewport( 0, 0, dw, dh );
+	gl3_vp_cache[0] = 0; gl3_vp_cache[1] = 0; gl3_vp_cache[2] = dw; gl3_vp_cache[3] = dh;
 
 	// The composite owns its pipeline state. It must not inherit the last
 	// drawSurf's state: a stencil phase leaves GL_STENCIL_TEST enabled and a
@@ -2944,7 +3308,7 @@ void vk_present_frame( void )
 	qglDepthMask( GL_FALSE );
 
 	if ( gl3_gamma_program ) {
-		qglUseProgram( gl3_gamma_program );
+		GL3_UseProgram( gl3_gamma_program );
 		// Gamma constants are per-frame: r_gamma / r_greyscale / overbright can
 		// change without restarting the renderer.
 		if ( gl3_gamma_loc[0] >= 0 ) qglUniform1i( gl3_gamma_loc[0], 0 );
@@ -2960,7 +3324,7 @@ void vk_present_frame( void )
 		qglBindVertexArray( gl3_gamma_vao );
 		qglDrawArrays( GL_TRIANGLE_STRIP, 0, 4 );
 		qglBindVertexArray( gl3_vao );
-		qglUseProgram( 0 );
+		GL3_UseProgram( 0 );
 	} else {
 		// No gamma program: blit the colour target directly. This is a
 		// documented fallback, so say it out loud instead of silently losing
@@ -3057,7 +3421,7 @@ void vk_bind_pipeline( uint32_t pipeline )
 		return;
 	}
 
-	qglUseProgram( prog->program );
+	GL3_UseProgram( prog->program );
 	GL3_SetState( def );
 
 	// Per-pipeline constants expressible as uniforms.
@@ -3151,14 +3515,19 @@ static void GL3_BindLightingGeometry( int bundle )
 			ri.Printf( PRINT_WARNING, "GLES3: lighting stream overflow: need %u of %u bytes "
 				"(count=%d bundle=%d) -- draw skipped\n", total, gl3_vbo_size, count, bundle );
 		}
+		gl3_draw_skip = qtrue;
 		return;
 	}
 
-	qglBindVertexArray( gl3_vao );
-	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
+	uint32_t soff[3];
+	uint32_t base = 0;
+	qboolean fast;
 
-	// Same one-upload contract as GL3_BindTessellation(): stage on the CPU,
-	// then a single glBufferSubData.
+	qglBindVertexArray( gl3_vao );
+
+	// Stage the three slices on the CPU, then hand the driver one write: a
+	// memcpy into this frame's persistent store, or one glBufferSubData into the
+	// per-frame orphaned store (see the gl3_store[] block comment).
 	for ( i = 0; i < 3; i++ ) {
 		GLsizeiptr bytes = (GLsizeiptr)count * layout[i].stride;
 		const void *p = src[i];
@@ -3172,14 +3541,28 @@ static void GL3_BindLightingGeometry( int bundle )
 			p = gl3_zero_attr;
 		}
 
+		soff[i] = offset;
 		Com_Memcpy( gl3_vbo_cpu + offset, p, (size_t)bytes );
-		qglEnableVertexAttribArray( layout[i].loc );
-		qglVertexAttribPointer( layout[i].loc, layout[i].size, GL_FLOAT, GL_FALSE,
-			layout[i].stride, (const void *)(uintptr_t)offset );
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
 	}
 
-	qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
+	fast = GL3_StoreReserve( 4, total, &base );
+	if ( fast ) {
+		gl3_draw_vbo = gl3_store_frame->buffer;
+		GL3_StoreWrite( base, gl3_vbo_cpu, total );
+	} else {
+		base = 0;
+		gl3_draw_vbo = gl3_vbo;
+		GL3_BindArrayBuffer( gl3_vbo );
+		qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
+	}
+
+	GL3_BindArrayBuffer( gl3_draw_vbo );
+	for ( i = 0; i < 3; i++ ) {
+		qglEnableVertexAttribArray( layout[i].loc );
+		qglVertexAttribPointer( layout[i].loc, layout[i].size, GL_FLOAT, GL_FALSE,
+			layout[i].stride, (const void *)(uintptr_t)( base + soff[i] ) );
+	}
 }
 
 // Upload this stage's vertex inputs into the fixed stream buffer.
@@ -3270,21 +3653,29 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 				"(count=%d flags=0x%x mask=0x%x) -- draw skipped\n",
 				total, gl3_vbo_size, count, flags, mask );
 		}
+		gl3_draw_skip = qtrue;
 		return;
 	}
 
+	uint32_t soff[GL3_ATTR_COUNT];
+	uint32_t base = 0;
+	qboolean fast;
+
 	qglBindVertexArray( gl3_vao );
-	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 
 	// Pack every consumed input into the CPU staging image first, then hand the
-	// driver one glBufferSubData for the whole draw. The old loop issued one
-	// upload per attribute (3..8 of them on the multitexture/blend
-	// permutations); the bytes and the offsets are identical.
+	// driver one write for the whole draw: a memcpy into this frame's
+	// persistent-mapped store, or one glBufferSubData into the per-frame
+	// orphaned store. The old loop issued one driver upload per attribute (3..8
+	// on the multitexture/blend permutations) and, on Adreno, that meant an
+	// allocate/zero/map/cache-clean per send (see the gl3_store[] block
+	// comment).
 	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
 		const gl3_attr_def_t *a = &gl3_attr_defs[i];
 		GLsizeiptr bytes;
 		const void *src;
 
+		soff[i] = 0;
 		if ( !( consumed & a->flag ) ) {
 			// Declared by the program but not supplied by this stage: disabling
 			// the array makes the shader read the generic default (0,0,0,1)
@@ -3307,15 +3698,33 @@ static void GL3_BindTessellation( const gl3_program_t *prog )
 			src = gl3_zero_attr;
 		}
 
+		soff[i] = offset;
 		Com_Memcpy( gl3_vbo_cpu + offset, src, (size_t)bytes );
-		qglEnableVertexAttribArray( a->loc );
-		qglVertexAttribPointer( a->loc, a->size, a->type, a->normalized, a->stride,
-			(const void *)(uintptr_t)offset );
-
 		offset = (uint32_t)PAD( offset + (uint32_t)bytes, 4 );
 	}
 
-	qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
+	fast = GL3_StoreReserve( 4, total, &base );
+	if ( fast ) {
+		gl3_draw_vbo = gl3_store_frame->buffer;
+		GL3_StoreWrite( base, gl3_vbo_cpu, total );
+	} else {
+		base = 0;
+		gl3_draw_vbo = gl3_vbo;
+		GL3_BindArrayBuffer( gl3_vbo );
+		qglBufferSubData( GL_ARRAY_BUFFER, 0, (GLsizeiptr)total, gl3_vbo_cpu );
+	}
+
+	GL3_BindArrayBuffer( gl3_draw_vbo );
+	for ( i = 0; i < GL3_ATTR_COUNT; i++ ) {
+		const gl3_attr_def_t *a = &gl3_attr_defs[i];
+
+		if ( !( consumed & a->flag ) )
+			continue;
+
+		qglEnableVertexAttribArray( a->loc );
+		qglVertexAttribPointer( a->loc, a->size, a->type, a->normalized, a->stride,
+			(const void *)(uintptr_t)( base + soff[i] ) );
+	}
 }
 
 void vk_bind_index( void )
@@ -3340,11 +3749,29 @@ void vk_bind_index_ext( const int numIndexes, const uint32_t *indexes )
 		return;
 	}
 
-	// The store is allocated once at init: re-specifying it with glBufferData on
-	// every draw was a driver-side allocation per draw call.
-	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
-	qglBufferSubData( GL_ELEMENT_ARRAY_BUFFER, 0,
-		(GLsizeiptr)( numIndexes * (int)sizeof( glIndex_t ) ), indexes );
+	{
+		uint32_t bytes = (uint32_t)numIndexes * (uint32_t)sizeof( glIndex_t );
+		uint32_t base = 0;
+
+		if ( GL3_StoreReserve( 4, bytes, &base ) ) {
+			gl3_draw_ibo = gl3_store_frame->buffer;
+			if ( GL3_StoreIsMapped() ) {
+				Com_Memcpy( gl3_store_frame->mapped + base, indexes, bytes );
+			} else {
+				GL3_BindElementBuffer( gl3_draw_ibo );
+				qglBufferSubData( GL_ELEMENT_ARRAY_BUFFER, (GLintptr)base,
+					(GLsizeiptr)bytes, indexes );
+			}
+			gl3_draw_index_offset = base;
+		} else {
+			// per-draw fallback (the store is full for this frame)
+			gl3_draw_ibo = gl3_ibo;
+			gl3_draw_index_offset = 0;
+			GL3_BindElementBuffer( gl3_ibo );
+			qglBufferSubData( GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)bytes, indexes );
+		}
+		GL3_BindElementBuffer( gl3_draw_ibo );
+	}
 	gl3_cmd.num_indexes = numIndexes;
 }
 
@@ -3386,15 +3813,32 @@ static void GL3_UploadUniforms( void )
 {
 	uint32_t offset = gl3_cmd.descriptor_set.offset[VK_DESC_UNIFORM];
 	uint32_t size = sizeof( vkUniform_t );
+	uint32_t base = 0;
+	const void *src;
 
 	if ( offset + size > GL3_UNIFORM_STAGE_SIZE )
 		offset = 0;
+	src = gl3_uniform_stage + offset;
 
-	// gl3_ubo is bound to uniform block binding point 0 once per frame
-	// (vk_begin_frame); the buffer object never changes, so only the contents
-	// are updated here.
-	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
-	qglBufferSubData( GL_UNIFORM_BUFFER, 0, (GLsizeiptr)size, gl3_uniform_stage + offset );
+	// The block goes into this frame's geometry store like the vertices, at an
+	// offset that respects GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, so a draw costs a
+	// memcpy plus one glBindBufferRange instead of a driver-side copy.
+	if ( GL3_StoreReserve( gl3_uniform_align, size, &base ) ) {
+		gl3_draw_ubo = gl3_store_frame->buffer;
+		if ( GL3_StoreIsMapped() ) {
+			Com_Memcpy( gl3_store_frame->mapped + base, src, size );
+		} else {
+			GL3_BindArrayBuffer( gl3_store_frame->buffer );
+			qglBufferSubData( GL_ARRAY_BUFFER, (GLintptr)base, (GLsizeiptr)size, src );
+		}
+	} else {
+		gl3_draw_ubo = gl3_ubo;
+		base = 0;
+		qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
+		qglBufferSubData( GL_UNIFORM_BUFFER, 0, (GLsizeiptr)size, src );
+	}
+
+	qglBindBufferRange( GL_UNIFORM_BUFFER, 0, gl3_draw_ubo, (GLintptr)base, (GLsizeiptr)size );
 }
 
 // The front end bakes the primitive topology into the pipeline def and the
@@ -3443,6 +3887,8 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 		return;		// permutation failed to build; never draw with a stale program
 	}
 
+	gl3_draw_skip = qfalse;
+
 	// Belt and braces for the 2D phase: vk_bind_pipeline() already enters it
 	// before applying the pipeline's state, but the target/state guarantee must
 	// not depend on that call having happened for *this* draw. The function is
@@ -3490,7 +3936,7 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 	// Make the program current before any glUniform*: setting a uniform on a
 	// program that is not current is GL_INVALID_OPERATION and leaves the value
 	// at its default.
-	qglUseProgram( prog->program );
+	GL3_UseProgram( prog->program );
 
 	// The mvp is a backend-side scalar (the Vulkan front end pushes it per view
 	// through vk_update_mvp). Make the value a function of the projection mode
@@ -3532,9 +3978,19 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 		GL3_BindTessellation( prog );
 	}
 
+	if ( gl3_draw_skip ) {
+		// vk_bind_geometry() could not supply this stage's inputs.
+		gl3_draw_skip = qfalse;
+		return;
+	}
+
 	if ( indexed ) {
 		if ( gl3_cmd.num_indexes > 0 ) {
-			qglDrawElements( mode, gl3_cmd.num_indexes, GL_UNSIGNED_INT, NULL );
+			// The index data lives in this draw's store at gl3_draw_index_offset
+			// (vk_bind_index_ext), so the element array offset is not 0 any more.
+			GL3_BindElementBuffer( gl3_draw_ibo );
+			qglDrawElements( mode, gl3_cmd.num_indexes, GL_UNSIGNED_INT,
+				(const void *)(uintptr_t)gl3_draw_index_offset );
 		}
 	} else if ( tess.numVertexes > 0 ) {
 		qglDrawArrays( mode, 0, tess.numVertexes );
@@ -3876,13 +4332,18 @@ static void GL3_TestFlare( gl3_flare_t *f )
 	verts[3][0] = verts[1][0];                  verts[3][1] = verts[2][1];                  verts[3][2] = z;
 
 	qglBindVertexArray( gl3_vao );
+	// This binds a buffer outside the geometry store; invalidate the bind cache
+	// so the next draw re-binds its own store instead of trusting it.
+	gl3_bound_vbo = 0;
+	qglBindVertexArray( gl3_vao );
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_flare_vbo );
+	gl3_bound_vbo = gl3_flare_vbo;
 	qglBufferData( GL_ARRAY_BUFFER, sizeof( verts ), verts, GL_STREAM_DRAW );
 	qglEnableVertexAttribArray( 0 );
 	qglVertexAttribPointer( 0, 3, GL_FLOAT, GL_FALSE, sizeof( verts[0] ), (const void *)0 );
 
 	prevProgram = 0;
-	qglUseProgram( gl3_flare_prog );
+	GL3_UseProgram( gl3_flare_prog );
 	if ( gl3_flare_mvp_loc >= 0 ) {
 		float ident[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 		qglUniformMatrix4fv( gl3_flare_mvp_loc, 1, GL_FALSE, ident );
@@ -3901,7 +4362,8 @@ static void GL3_TestFlare( gl3_flare_t *f )
 
 	qglColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
 	qglDepthMask( GL_FALSE );
-	qglUseProgram( prevProgram );
+	GL3_UseProgram( prevProgram );
+	gl3_bound_vbo = 0;	// the flare VBO is still bound; the next draw re-binds
 }
 
 void RB_RenderFlares( void )
