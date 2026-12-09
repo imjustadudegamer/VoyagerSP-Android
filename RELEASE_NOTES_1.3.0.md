@@ -3,7 +3,7 @@
 Release of the _Star Trek: Voyager — Elite Force_ single-player port — Android APK
 and Linux AppImage.
 
-**New: OpenGL ES 3.2 renderer**
+**New on Android: OpenGL ES 3.2 renderer**
 * A second renderer is now available next to Vulkan. Select it in **Video Options →
   Renderer**, or with `setrenderer gles3` in the console; the change applies on the
   next launch. Vulkan remains the default.
@@ -13,6 +13,8 @@ and Linux AppImage.
   save thumbnails), not a reduced mode.
 * Vulkan is no longer a required device feature, so the APK also installs on
   OpenGL ES-only devices.
+* The ES 3.2 renderer ships in the Android APK; the Linux AppImage remains
+  Vulkan-only.
 
 **Fixes and compatibility**
 * Fixed black or missing textures caused by incomplete non-square mip chains (GL
