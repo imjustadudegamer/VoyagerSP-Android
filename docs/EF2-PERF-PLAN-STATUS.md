@@ -19,7 +19,7 @@ module). Vulkan changes are called out individually in §3.4.
 | # | plan item | status | expected win at 60 fps | confidence | A/B switch |
 |---|---|---|---|---|---|
 | 1 | Instrumentation + per-draw dedupe (state / texture / uniform / pipeline constants) | **implemented** | 0.6–1.8 ms | medium | `r_glDedupe 0/1`, `r_glStats 1` |
-| 2 | Static world vertex arena (`vk_vbo.c` in the GLES3 target) | **implemented, default ON** (A/B passed) | 0.5–2.0 ms + fewer draws | low–medium | `r_vbo 0` rollback, next map |
+| 2 | Static world vertex arena (`vk_vbo.c` in the GLES3 target) | **implemented, default off** | 0.5–2.0 ms + fewer draws | low–medium, **high visual risk** | `r_vbo 0/1` (latched) |
 | 3 | Frame pacing: exact-µs wait, 5 kHz pump, 1 kHz pad poll, monotonic clock, forced swap 0 | **implemented** | 0.3–1.0 ms (clock/pacing; pad throttle inert in SP) | medium | `com_frameWait 0/1`, `in_padPollUsec 0/1000` |
 | 4 | Direct pack into the mapped store + store cap/`store low` telemetry | **implemented** | 0.3–0.8 ms | medium | `r_tessMap 0/1` |
 | 5 | 2D uniform-block skip + program-prewarm completeness | **implemented** | 0.1–0.3 ms + load-time | low; prewarm high | `r_glDedupe 0/1`, `r_glStats 1` |
@@ -95,7 +95,7 @@ Files: `src/CMakeLists.txt`, `renderervk/tr_local.h` (comment only),
 * `vk_bind_index` returns without uploading tessellation indexes when a VBO run
   is active, and `vk_draw_geometry` calls `VBO_RenderIBOItems()` instead of the
   streaming draw.
-* **`r_vbo` defaults to 1 on both renderers** (`tr_init.c`, scoped by
+* **`r_vbo` defaults to 0 for the GLES3 module** (`tr_init.c`, scoped by
   `USE_GLES3_BACKEND`; Vulkan keeps 1). At 0 the builder returns before
   allocating, `shader->isStaticShader` stays false, `tess.vboIndex` never
   becomes non-zero, and the front end tessellates exactly as before. The

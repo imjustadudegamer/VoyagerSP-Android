@@ -1649,13 +1649,15 @@ static void R_Register( void )
 	ri.Cvar_SetDescription( r_mergeLightmaps, "Merge built-in small lightmaps into bigger lightmaps (atlases)." );
 #if defined (USE_VULKAN) && defined (USE_VBO)
 #ifdef USE_GLES3_BACKEND
-	// Static world VBO is ON by default for the GLES3 backend: the device A/B
-	// passed (the arena renders static BSP geometry from one uploaded blob and
-	// removes the per-frame vertex pack for those surfaces). r_vbo is shared
-	// with Vulkan, which also archives 1, so the value now applies directly on
-	// both backends; `r_vbo 0` disables it. Non-latched: the arena is chosen
-	// when the map is built, so a change takes effect on the next map load.
-	r_vbo = ri.Cvar_Get( "r_vbo", "1", CVAR_ARCHIVE );
+	// The static world VBO is a shipped option for the GLES3 backend, but it is
+	// the one change that can alter world geometry, so it starts off until the
+	// device visual A/B in renderergles3/LAUNCH-TEST.md passes. This value is
+	// only the fresh-config default: r_vbo is shared with Vulkan (which
+	// archives its own default 1 into the same config), so the backend's
+	// vk_static_vbo_enabled() additionally requires the value to have been set
+	// after renderer init. A console `/r_vbo 1` before a map load is the A/B.
+	// The cvar is non-latched here: the arena is chosen when the map is built.
+	r_vbo = ri.Cvar_Get( "r_vbo", "0", CVAR_ARCHIVE );
 #else
 	r_vbo = ri.Cvar_Get( "r_vbo", "1", CVAR_ARCHIVE | CVAR_LATCH );
 #endif

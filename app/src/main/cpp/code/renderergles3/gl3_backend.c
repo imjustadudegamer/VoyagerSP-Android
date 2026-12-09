@@ -184,6 +184,7 @@ static cvar_t			*r_tessMap;
 // buffer; the front end queues item indices per frame instead of tessellating.
 static GLuint			gl3_world_vbo;
 static uint32_t			gl3_world_vbo_size;
+static int				gl3_r_vbo_seen;		// r_vbo->modificationCount at renderer init
 static GLuint			gl3_soft_ibo;			// host-visible runs below MIN_IBO_RUN
 static uint32_t			gl3_soft_ibo_size;
 static byte				*gl3_soft_cpu;
@@ -3229,6 +3230,23 @@ void vk_create_pipelines( void )
 	qboolean polygon_offset[2] = { qfalse, qtrue };
 	int i, j, k;
 
+	// r_vbo is shared with Vulkan, whose sessions archive their default 1 into
+	// the same config. Capture the value's modification count once per process
+	// (r_vboSeen is an engine cvar, so it survives the module reload a
+	// vid_restart does) after R_Register has read the config. A later console
+	// `/r_vbo 1` bumps the count and is honoured; the inherited value is not.
+	// This function runs in R_Init after R_Register, so the config is in.
+	if ( r_vbo ) {
+		int seen = ri.Cvar_VariableIntegerValue( "r_vboSeen" );
+
+		if ( seen > 0 ) {
+			gl3_r_vbo_seen = seen;
+		} else {
+			gl3_r_vbo_seen = r_vbo->modificationCount > 0 ? r_vbo->modificationCount : 1;
+			ri.Cvar_SetValue( "r_vboSeen", (float)gl3_r_vbo_seen );
+		}
+	}
+
 	Com_Memset( &def, 0, sizeof( def ) );
 	def.shader_type = TYPE_SIGNLE_TEXTURE;
 	def.mirror = qfalse;
@@ -4883,9 +4901,12 @@ qboolean vk_bloom( void )
 // ---------------------------------------------------------------------------
 qboolean vk_static_vbo_enabled( void )
 {
-	// Both backends answer from the same shared cvar, which defaults to 1.
-	// `r_vbo 0` disables the static arena; the next map load rebuilds without it.
-	return ( r_vbo && r_vbo->integer ) ? qtrue : qfalse;
+	// Vulkan answers from r_vbo directly. GLES3 ships the arena off: the cvar is
+	// shared with Vulkan, whose sessions archive their default 1 into the same
+	// config, so only a value set after this renderer initialised (a console
+	// `/r_vbo 1` before the map loads) enables it.
+	return ( r_vbo && r_vbo->integer && r_vbo->modificationCount != gl3_r_vbo_seen )
+		? qtrue : qfalse;
 }
 
 

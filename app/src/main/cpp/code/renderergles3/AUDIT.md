@@ -1016,12 +1016,15 @@ points attributes into the blob in `vk_bind_geometry`, suppresses the
 tessellation index upload in `vk_bind_index`, and calls `VBO_RenderIBOItems()`
 from `vk_draw_geometry`. `r_vbo` defaults to **0** for this module
 (`tr_init.c`, `USE_GLES3_BACKEND` branch); at 0 the builder returns before
-allocating and the streaming path is unchanged byte for byte. `r_vbo` is shared
-with Vulkan and both backends answer from it directly (`vk_static_vbo_enabled()`);
-it now defaults to **1** on both, after the device A/B in LAUNCH-TEST §2e passed.
-`r_vbo 0` disables the arena and takes effect at the next map load (non-latched).
-If a surface looks wrong with the arena on, `r_vbo 0` is the rollback; the
-streaming path is byte-identical.
+allocating and the streaming path is unchanged byte for byte. Because the cvar
+is shared with Vulkan (whose default is 1 and whose sessions archive it into the
+same config), `R_BuildWorldVBO` asks `vk_static_vbo_enabled()`: Vulkan answers
+from `r_vbo` as before, GLES3 only honours a value set after renderer init (the
+`modificationCount` baseline is captured once per process in
+`vk_create_pipelines`, after `R_Register`, and remembered in the engine cvar
+`r_vboSeen`). A console `/r_vbo 1` before a map load is the A/B and takes effect
+at that map load; an inherited value cannot silently enable the arena. The arena
+is the high-risk visual item: it ships off until the LAUNCH-TEST §2e A/B passes.
 
 ### 3. Frame policy
 

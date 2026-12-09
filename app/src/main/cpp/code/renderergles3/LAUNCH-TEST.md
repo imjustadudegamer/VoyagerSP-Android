@@ -230,10 +230,13 @@ ratio > 60 %, `libGLESv2_adreno` share and thread `stime` down at equal frame
 time, pixels equal between arms. A pixel difference only with dedupe on is a
 missed invalidation (the direct-writer list is AUDIT §5l.1).
 
-**2. Static world VBO (`r_vbo`; default **1** on both renderers, applied at
-map load; non-latched).** `r_vbo 0` disables the arena and is the rollback if a
-surface looks wrong; the streaming path is then byte-identical. With the arena
-on the log adds
+**2. Static world VBO (`r_vbo`; set it **after** the renderer is up, then
+`vid_restart` or load the save).** The GLES3 default is **0**, and the backend
+only honours an `r_vbo` set after renderer init (`vk_static_vbo_enabled`, with
+the process baseline captured in `vk_create_pipelines`). A `1` inherited from a
+Vulkan session's archived config is ignored, a `+set r_vbo 1` on the command
+line is also treated as inherited, and a GLES3 session never rewrites Vulkan's
+value. With a console `r_vbo 1` the log adds
 `GLES3: static world VBO N KB uploaded (r_vbo 1)` and
 `...found N VBO surfaces (X vertexes, Y indexes)`; `[GL3:frame]` should show
 fewer vertex sends/draws. Pass (all four): the world is visible, lit and
