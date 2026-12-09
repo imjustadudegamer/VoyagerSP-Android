@@ -44,3 +44,6 @@ binary_analysis/
 thirdparty/
 *.DLL
 *.EXE
+
+# Local release artifacts (uploaded to GitHub Releases)
+/dist/
