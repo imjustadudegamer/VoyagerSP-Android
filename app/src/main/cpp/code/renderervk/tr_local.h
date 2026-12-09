@@ -1422,6 +1422,7 @@ extern cvar_t	*r_stereoSeparation;			// separation of cameras for stereo renderi
 extern cvar_t	*r_lodbias;				// push/pull LOD transitions
 extern cvar_t	*r_lodscale;
 extern cvar_t	*r_smp;			// run the back-end on a dedicated render thread
+extern cvar_t	*r_ext_texture_env_add;		// additive multitexture collapse (renderergles3 reads it too)
 
 extern cvar_t	*r_teleporterFlash;		// teleport hyperspace visual
 

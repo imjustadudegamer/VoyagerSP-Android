@@ -133,6 +133,17 @@ static uint32_t			gl3_geometry_flags;
 static qboolean			gl3_initialized;
 static qboolean			gl3_frame_active;
 static qboolean			gl3_screenmap_pending;
+// The 2D phase is entered lazily at the first draw after the 3D scene and is
+// where the framebuffer/state is forced to what the 2D UI needs (see
+// GL3_Begin2DPhase). gl3_mvp_projection2d records which projection the cached
+// mvp[] belongs to, so a draw can never use the 3D matrix for 2D geometry or
+// the other way round.
+static qboolean			gl3_in_2d;
+static qboolean			gl3_mvp_projection2d;
+// Vulkan renders the screenMap/mirror pass at 1/16 of the view size on each
+// axis (vk.c: vk.screenMapWidth = glConfig.vidWidth / 16). This backend used
+// the full main-target size, so that pass cost 256x more fill than Vulkan.
+static int				gl3_screenmap_w, gl3_screenmap_h;
 static vec4_t			gl3_clear_color;
 static qboolean			gl3_bloom_warned;
 static qboolean			gl3_smp_warned;
@@ -781,14 +792,29 @@ static const gl3_attr_def_t gl3_attr_defs[] = {
 // The front-end array behind an input location. A NULL is a front-end contract
 // violation (see the note in GL3_BindTessellation), never a reason to hand the
 // driver a NULL pointer.
+// R_ComputeTexCoords() only publishes tess.svars.texcoordPtr[b] on the paths
+// that actually generate coordinates, and R_ComputeColors() fills
+// tess.svars.colors[b] in place. When a bundle's array was not generated (its
+// image is missing, or the front end took the TCGEN_BAD early-out) the pointer
+// is either NULL or still the previous surface's, while the surface's own
+// tessellation arrays -- tess.texCoords[b] (diffuse/lightmap UVs straight from
+// the BSP or the model) and tess.vertexColors -- are always valid for the
+// current tessellation. Falling back to those is what the front end would have
+// produced for TCGEN_TEXTURE/TCGEN_LIGHTMAP without texmods; uploading zeros
+// instead made a lightmapped surface sample the atlas origin, i.e. one constant
+// texel over the whole surface (a dark, unlit world).
 static const void *GL3_AttrSource( GLint loc )
 {
 	switch ( loc ) {
 	case 0: return &tess.xyz[0];
 	case 1: return tess.svars.colors[0][0].rgba;
-	case 2: return tess.svars.texcoordPtr[0];
-	case 3: return tess.svars.texcoordPtr[1];
-	case 4: return tess.svars.texcoordPtr[2];
+	case 2: return tess.svars.texcoordPtr[0] ? tess.svars.texcoordPtr[0] : tess.texCoords[0];
+	case 3: return tess.svars.texcoordPtr[1] ? tess.svars.texcoordPtr[1] : tess.texCoords[1];
+	// stage 2 (three-bundle permutations, only reachable when the front end
+	// enables the mtEnv3 collapse) has no raw tess.texCoords[] array: the
+	// engine's tessellation only carries two bundles, so its staging array is
+	// the only storage it can ever have.
+	case 4: return tess.svars.texcoordPtr[2] ? tess.svars.texcoordPtr[2] : tess.svars.texcoords[2];
 	case 5: return &tess.normal[0];
 	case 6: return tess.svars.colors[1][0].rgba;
 	case 7: return tess.svars.colors[2][0].rgba;
@@ -1270,6 +1296,7 @@ static void GL3_SetState( const Vk_Pipeline_Def *def )
 
 	if ( state_bits & ( GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS ) ) {
 		qglEnable( GL_BLEND );
+		qglBlendEquation( GL_FUNC_ADD );	// create_pipeline: colorBlendOp/alphaBlendOp = ADD
 		qglBlendFunc( GL3_BlendFactor( state_bits & GLS_SRCBLEND_BITS ),
 		              GL3_BlendFactor( state_bits & GLS_DSTBLEND_BITS ) );
 	} else {
@@ -1445,11 +1472,11 @@ static void GL3_DefaultMVP( float *mvp )
 // GL objects
 // ---------------------------------------------------------------------------
 
-static void GL3_CreateTarget( GLuint *fbo, GLuint *color, GLuint *depth )
+static void GL3_CreateTarget( GLuint *fbo, GLuint *color, GLuint *depth, int width, int height )
 {
 	qglGenTextures( 1, color );
 	qglBindTexture( GL_TEXTURE_2D, *color );
-	qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, gl3_width, gl3_height, 0,
+	qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
 		GL_RGBA, GL_UNSIGNED_BYTE, NULL );
 	qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 	qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
@@ -1458,7 +1485,7 @@ static void GL3_CreateTarget( GLuint *fbo, GLuint *color, GLuint *depth )
 
 	qglGenRenderbuffers( 1, depth );
 	qglBindRenderbuffer( GL_RENDERBUFFER, *depth );
-	qglRenderbufferStorage( GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, gl3_width, gl3_height );
+	qglRenderbufferStorage( GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height );
 
 	qglGenFramebuffers( 1, fbo );
 	qglBindFramebuffer( GL_FRAMEBUFFER, *fbo );
@@ -1480,23 +1507,21 @@ static void GL3_DestroyTarget( GLuint *fbo, GLuint *color, GLuint *depth )
 	if ( *depth ) { qglDeleteRenderbuffers( 1, depth ); *depth = 0; }
 }
 
-// MSAA selection. The Android port documents that low-end Mali/PowerVR parts
-// can lose the device under multisampled rendering, and its Vulkan path gates
-// MSAA off on those families; the same caution is applied here. Anything else
-// honours r_ext_multisample (capped by GL_MAX_SAMPLES).
+// MSAA selection. The Vulkan module gates MSAA off on Mali/PowerVR because of a
+// Vulkan device-loss defect under multisampled rendering (see NOTES.md and
+// renderervk/vk.c); that defect is a Vulkan swapchain/queue problem and has no
+// GLES equivalent, so the gate is deliberately NOT copied here: GLES 3.2
+// multisampled renderbuffers are core and both the Mali and Adreno drivers
+// handle them. What the user selected with r_ext_multisample is honoured, capped
+// by GL_MAX_SAMPLES and refused if the multisampled framebuffer turns out to be
+// incomplete (GL3_CreateMSAA falls back to 1 sample and says so).
 static int GL3_ChooseSamples( void )
 {
-	const char *renderer = qglGetString ? (const char *)qglGetString( GL_RENDERER ) : "";
 	GLint maxSamples = 1;
 	int requested = r_ext_multisample ? r_ext_multisample->integer : 1;
 
 	if ( requested < 2 )
 		return 1;
-
-	if ( renderer && ( Q_stristr( renderer, "Mali" ) || Q_stristr( renderer, "PowerVR" ) ) ) {
-		ri.Printf( PRINT_ALL, "GLES3: MSAA disabled on %s (documented Mali/PowerVR device-loss caution)\n", renderer );
-		return 1;
-	}
 
 	qglGetIntegerv( GL_MAX_SAMPLES, &maxSamples );
 	if ( maxSamples < 2 )
@@ -1552,8 +1577,16 @@ static void GL3_CreateTargets( void )
 	if ( gl3_main_fbo )
 		return;
 
-	GL3_CreateTarget( &gl3_main_fbo, &gl3_main_color, &gl3_main_depth );
-	GL3_CreateTarget( &gl3_screenmap_fbo, &gl3_screenmap_color, &gl3_screenmap_depth );
+	gl3_screenmap_w = gl3_width / 16;
+	gl3_screenmap_h = gl3_height / 16;
+	if ( gl3_screenmap_w < 4 )
+		gl3_screenmap_w = 4;
+	if ( gl3_screenmap_h < 4 )
+		gl3_screenmap_h = 4;
+
+	GL3_CreateTarget( &gl3_main_fbo, &gl3_main_color, &gl3_main_depth, gl3_width, gl3_height );
+	GL3_CreateTarget( &gl3_screenmap_fbo, &gl3_screenmap_color, &gl3_screenmap_depth,
+		gl3_screenmap_w, gl3_screenmap_h );
 
 	// The screenMap pass writes the mirror image; the front end binds it by
 	// descriptor, the same convention as an image_t.
@@ -1695,11 +1728,21 @@ static void GL3_ResolveMSAA( void )
 	if ( gl3_samples > 1 && gl3_msaa_fbo ) {
 		qglBindFramebuffer( GL_READ_FRAMEBUFFER, gl3_msaa_fbo );
 		qglBindFramebuffer( GL_DRAW_FRAMEBUFFER, gl3_main_fbo );
-		// Resolve depth too: the rest of the frame may draw 3D after the bloom
-		// (the front end does that for in-world UI/heads) and it must depth-test
-		// against the scene it is drawn over, not an empty buffer.
+
+		// Colour and depth/stencil are resolved in two calls on purpose. A
+		// DEPTH24_STENCIL8 attachment carries both aspects, and GLES requires
+		// both mask bits when resolving such a format: a colour+depth blit in
+		// one call (what this used to be) is GL_INVALID_OPERATION for the depth
+		// part, which rejects the *whole* blit -- i.e. the scene never reaches
+		// gl3_main_color and the composite draws a stale frame. That path only
+		// became reachable now that the Mali/PowerVR MSAA gate is gone.
 		qglBlitFramebuffer( 0, 0, gl3_width, gl3_height, 0, 0, gl3_width, gl3_height,
-			GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST );
+			GL_COLOR_BUFFER_BIT, GL_NEAREST );
+		// Resolve depth too: the rest of the frame may draw 3D after this point
+		// (the cgame's 3D item icons run inside CG_Draw2D) and it must depth
+		// test against the scene it is drawn over, not an empty buffer.
+		qglBlitFramebuffer( 0, 0, gl3_width, gl3_height, 0, 0, gl3_width, gl3_height,
+			GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST );
 	}
 	qglBindFramebuffer( GL_FRAMEBUFFER, gl3_main_fbo );
 }
@@ -1845,6 +1888,14 @@ void vk_initialize( void )
 	vk.extraPicmip = 0;
 	vk.samplerAnisotropy = qfalse;
 	vk.maxAnisotropy = 0;
+	// tr_shader.c's CollapseMultitexture() refuses the GL_ADD collapse when this
+	// is qfalse (renderervk/vk.c sets it from r_ext_texture_env_add). Additive
+	// blending is core GLES 3.2 and this backend implements the same
+	// TYPE_*_ADD2/ADD3 permutations the Vulkan backend bakes, so keep the same
+	// value the Vulkan module would report: without it, every two-stage
+	// additive detail/lightmap shader stays two draw calls where Vulkan does
+	// one, and the pipeline defs the map prewarms differ between renderers.
+	glConfig.textureEnvAddAvailable = ( r_ext_texture_env_add && r_ext_texture_env_add->integer != 0 ) ? qtrue : qfalse;
 	// GLES can clear its own offscreen target, which is what this flag means to
 	// the shared front end (renderervk/vk.c sets it qtrue whenever fboActive).
 	// r_clear and the r_fastsky flat-sky path both gate on it.
@@ -1929,7 +1980,7 @@ void vk_initialize( void )
 	GL3_CreateMSAA();
 	GL3_CHECK( "create targets" );
 	GL3_LogTarget( "main", gl3_main_fbo, gl3_main_color, gl3_main_depth, gl3_width, gl3_height );
-	GL3_LogTarget( "screenMap", gl3_screenmap_fbo, gl3_screenmap_color, gl3_screenmap_depth, gl3_width, gl3_height );
+	GL3_LogTarget( "screenMap", gl3_screenmap_fbo, gl3_screenmap_color, gl3_screenmap_depth, gl3_screenmap_w, gl3_screenmap_h );
 	if ( gl3_msaa_fbo )
 		GL3_LogTarget( "msaa", gl3_msaa_fbo, gl3_msaa_color, gl3_msaa_depth, gl3_width, gl3_height );
 	GL3_CreateGammaProgram();
@@ -2588,14 +2639,39 @@ static qboolean GL3_FindScreenmapDrawsurfs( void )
 	}
 }
 
+// Size of the render pass the backend is currently recording. The main pass is
+// window-sized; the screenMap/mirror pass is 1/16 per axis, exactly like
+// renderervk/vk.c (vk.screenMapWidth = vidWidth / 16). vk.renderScaleX/Y are
+// what GL3_ViewportRect/GL3_ScissorRect scale the view's rectangle by, the same
+// contract vk.c's get_viewport_rect() uses.
+static void GL3_SetRenderPassScale( int pass )
+{
+	if ( pass == RENDER_PASS_SCREENMAP ) {
+		vk.renderWidth = gl3_screenmap_w;
+		vk.renderHeight = gl3_screenmap_h;
+		vk.renderScaleX = (float)gl3_screenmap_w / (float)gl3_width;
+		vk.renderScaleY = (float)gl3_screenmap_h / (float)gl3_height;
+	} else {
+		vk.renderWidth = gl3_width;
+		vk.renderHeight = gl3_height;
+		vk.renderScaleX = vk.renderScaleY = 1.0f;
+	}
+}
+
 static void GL3_BeginTarget( GLuint fbo, qboolean clear )
 {
+	int w = gl3_width, h = gl3_height;
+
 	if ( fbo == gl3_main_fbo && gl3_samples > 1 && gl3_msaa_fbo )
 		fbo = gl3_msaa_fbo;
+	else if ( fbo == gl3_screenmap_fbo ) {
+		w = gl3_screenmap_w;
+		h = gl3_screenmap_h;
+	}
 
 	qglBindFramebuffer( GL_FRAMEBUFFER, fbo );
-	qglViewport( 0, 0, gl3_width, gl3_height );
-	qglScissor( 0, 0, gl3_width, gl3_height );
+	qglViewport( 0, 0, w, h );
+	qglScissor( 0, 0, w, h );
 	qglEnable( GL_SCISSOR_TEST );
 
 	if ( clear ) {
@@ -2612,13 +2688,71 @@ static void GL3_BeginTarget( GLuint fbo, qboolean clear )
 void vk_begin_main_render_pass( void )
 {
 	vk.renderPassIndex = RENDER_PASS_MAIN;
+	GL3_SetRenderPassScale( RENDER_PASS_MAIN );
 	GL3_BeginTarget( gl3_main_fbo, qtrue );
+	gl3_in_2d = qfalse;
 	qglUseProgram( 0 );
 	vk.cmd->last_pipeline = 0;
 }
 
 void vk_end_render_pass( void )
 {
+}
+
+// ---------------------------------------------------------------------------
+// The 2D phase
+//
+// The front end switches to 2D with RB_SetGL2D() the moment the first
+// RB_StretchPic of the frame arrives (tr_backend.c), i.e. after the whole 3D
+// scene for that view. In Vulkan that transition is just state inside one
+// render pass; here it also has to guarantee three things that the shared front
+// end cannot express:
+//
+//  1. the draws land in the *single-sample* colour attachment the gamma
+//     composite reads (gl3_main_color). If MSAA is on, the scene is resolved
+//     first, exactly like Vulkan's single-sample post-bloom pass; if a
+//     screenMap pass was open (it would be at 1/16 size) the main target is
+//     bound instead, so 2D can never be drawn into the mirror target and then
+//     dropped by the composite;
+//  2. the viewport/scissor/depth range are the full window with 2D depth
+//     semantics, regardless of what the last 3D view left behind;
+//  3. no depth/stencil/colour-mask/cull/polygon-offset state from a 3D pass can
+//     reject the 2D draws. The per-pipeline state in GL3_SetState covers the
+//     pipeline's own bits, but the 2D pass is the one place where the backend
+//     must not depend on the last pipeline having been a 2D one.
+//
+// This is unconditional: it is entered on the first draw whose pipeline is
+// drawn with backEnd.projection2D set, which is precisely the contract the
+// front end uses for 2D (RB_SetGL2D) and for the 2D ortho in GL3_DefaultMVP.
+// ---------------------------------------------------------------------------
+static void GL3_Begin2DPhase( void )
+{
+	if ( gl3_in_2d )
+		return;
+	gl3_in_2d = qtrue;
+
+	// Resolve before the 2D draws: GL3_ResolveMSAA() blits the multisampled
+	// scene into gl3_main_color (colour *and* depth) and leaves gl3_main_fbo
+	// bound. With no MSAA it just binds the main target. Either way the 2D
+	// draws that follow end up in the attachment the composite reads.
+	GL3_ResolveMSAA();
+
+	vk.renderPassIndex = RENDER_PASS_MAIN;
+	GL3_SetRenderPassScale( RENDER_PASS_MAIN );
+
+	qglViewport( 0, 0, gl3_width, gl3_height );
+	qglScissor( 0, 0, gl3_width, gl3_height );
+	qglEnable( GL_SCISSOR_TEST );
+
+	qglDisable( GL_DEPTH_TEST );
+	qglDepthMask( GL_FALSE );
+	qglDepthRangef( 0.0f, 1.0f );
+	qglDisable( GL_STENCIL_TEST );
+	qglDisable( GL_CULL_FACE );
+	qglDisable( GL_POLYGON_OFFSET_FILL );
+	qglDisable( GL_BLEND );
+	qglColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
+	qglFrontFace( GL_CW );
 }
 
 void vk_begin_frame( void )
@@ -2650,6 +2784,8 @@ void vk_begin_frame( void )
 	gl3_screenmap_pending = GL3_FindScreenmapDrawsurfs();
 	gl3_bloom_done = qfalse;
 	gl3_resolved = qfalse;
+	gl3_in_2d = qfalse;
+	gl3_mvp_projection2d = qfalse;
 
 	// renderervk/vk.c's vk_begin_frame() resets this every frame. It gates the
 	// isScreenMap texture bind in R_BindAnimatedImage (tr_shade.c): leaving it
@@ -2661,12 +2797,17 @@ void vk_begin_frame( void )
 	qglBindBuffer( GL_ARRAY_BUFFER, gl3_vbo );
 	qglBindBuffer( GL_ELEMENT_ARRAY_BUFFER, gl3_ibo );
 	qglBindBuffer( GL_UNIFORM_BUFFER, gl3_ubo );
-	Com_Memset( gl3_uniform_stage, 0, GL3_UNIFORM_STAGE_SIZE );
+	// The uniform staging area is a write-only ring for this frame: every
+	// VK_PushUniform() state offset is rewritten before it is read, and the
+	// cursor starts at 0. Zeroing the whole 4 MB store here was a per-frame
+	// memset of memory nothing reads.
 
 	if ( gl3_screenmap_pending ) {
-		// Mirror/portal pass renders first into its own target; the front end
-		// switches to the main target when it reaches the flagged drawSurfs.
+		// Mirror/portal pass renders first into its own target (1/16 per axis,
+		// like Vulkan); the front end switches to the main target when it
+		// reaches the flagged drawSurfs.
 		vk.renderPassIndex = RENDER_PASS_SCREENMAP;
+		GL3_SetRenderPassScale( RENDER_PASS_SCREENMAP );
 		GL3_BeginTarget( gl3_screenmap_fbo, qtrue );
 	} else {
 		vk_begin_main_render_pass();
@@ -2780,6 +2921,8 @@ void vk_update_mvp( const float *m )
 		Com_Memcpy( gl3_mvp, m, sizeof( gl3_mvp ) );
 	else
 		GL3_DefaultMVP( gl3_mvp );
+
+	gl3_mvp_projection2d = backEnd.projection2D ? qtrue : qfalse;
 }
 
 void vk_reset_descriptor( int index )
@@ -2812,6 +2955,12 @@ void vk_bind_pipeline( uint32_t pipeline )
 
 	gl3_pipeline = (int)pipeline;
 	def = &vk.pipelines[pipeline].def;
+
+	// 2D transition: normalise the target and the fixed-function state *before*
+	// this pipeline's own state is applied, so the 2D draw can never inherit a
+	// 3D render target or a 3D pass's depth/stencil/colour-mask setup.
+	if ( backEnd.projection2D )
+		GL3_Begin2DPhase();
 
 	prog = GL3_GetProgram( def );
 	if ( !prog ) {
@@ -3200,10 +3349,16 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 
 	GL3_UpdateViewport( depth_range );
 
-	// Texture units: the front end bound image descriptors by role.
+	// Texture units: the front end bound image descriptors by role. Only the
+	// samplers this permutation declares need a unit: binding all three and the
+	// fog map on every draw (the old behaviour) is two to three redundant
+	// glActiveTexture+glBindTexture pairs per draw on hardware where a texture
+	// bind is the expensive state change.
 	GL3_BindTextureUnit( 0, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE0] );
-	GL3_BindTextureUnit( 1, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE1] );
-	GL3_BindTextureUnit( 2, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE2] );
+	if ( prog->loc_texture1 >= 0 )
+		GL3_BindTextureUnit( 1, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE1] );
+	if ( prog->loc_texture2 >= 0 )
+		GL3_BindTextureUnit( 2, gl3_cmd.descriptor_set.current[VK_DESC_TEXTURE2] );
 
 	// Fog source. Two different passes read a fog texture, and the front end
 	// records it in a different slot for each:
@@ -3233,6 +3388,17 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed )
 	// program that is not current is GL_INVALID_OPERATION and leaves the value
 	// at its default.
 	qglUseProgram( prog->program );
+
+	// The mvp is a backend-side scalar (the Vulkan front end pushes it per view
+	// through vk_update_mvp). Make the value a function of the projection mode
+	// actually in force at draw time instead of assuming the front end called
+	// vk_update_mvp() after switching to/from 2D: a 2D quad drawn with the 3D
+	// matrix has w=0 and is clipped away entirely, which is exactly how an
+	// in-game HUD/overlay can vanish while 2D-only frames (menus) are fine.
+	if ( ( backEnd.projection2D ? qtrue : qfalse ) != gl3_mvp_projection2d ) {
+		GL3_DefaultMVP( gl3_mvp );
+		gl3_mvp_projection2d = backEnd.projection2D ? qtrue : qfalse;
+	}
 
 	if ( prog->loc_mvp >= 0 )
 		qglUniformMatrix4fv( prog->loc_mvp, 1, GL_FALSE, gl3_mvp );
@@ -3678,9 +3844,21 @@ void RB_RenderFlares( void )
 
 		projection2D = backEnd.projection2D;
 		backEnd.projection2D = qtrue;
-		GL3_DefaultMVP( gl3_mvp );
-		if ( f->drawIntensity > 0.0f )
-			GL3_RenderFlare( f );
+		// The flare quad is 2D (window pixels), so it needs the 2D ortho. That
+		// must not clobber the matrix the rest of the view still needs: save it
+		// and restore it with the projection mode it was built for.
+		{
+			float saved_mvp[16];
+			qboolean saved_mode = gl3_mvp_projection2d;
+
+			Com_Memcpy( saved_mvp, gl3_mvp, sizeof( saved_mvp ) );
+			GL3_DefaultMVP( gl3_mvp );
+			gl3_mvp_projection2d = qtrue;
+			if ( f->drawIntensity > 0.0f )
+				GL3_RenderFlare( f );
+			Com_Memcpy( gl3_mvp, saved_mvp, sizeof( gl3_mvp ) );
+			gl3_mvp_projection2d = saved_mode;
+		}
 		backEnd.projection2D = projection2D;
 
 		GL3_TestFlare( f );
